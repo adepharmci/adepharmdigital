@@ -1,0 +1,7 @@
+services:
+  adepharm:
+    build: .
+    env_file: .env
+    ports:
+      - "80:8000"
+    restart: always
