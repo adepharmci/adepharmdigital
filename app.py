@@ -32,8 +32,15 @@ FIELDS = {
     "activites": {"nom": "t", "date": "t", "lieu": "t", "statut": "t", "presents": "n"},
     "partenaires": {"nom": "t", "type": "t", "contact": "t", "telephone": "t",
                     "email": "t", "statut": "t", "apport": "n"},
-    "projets": {"nom": "t", "responsable": "t", "echeance": "t", "statut": "t", "budget": "n"},
+    "transactions": {"partenaire": "t", "date": "t", "type": "t", "montant": "n",
+                     "mode": "t", "libelle": "t"},
+    "projets": {"nom": "t", "responsable": "t", "echeance": "t", "statut": "t", "budget": "n",
+                "lieu": "t", "description": "t", "image": "t", "publie": "t"},
 }
+# Onglets réservés à l'administrateur (modifiable avec la variable ADMIN_ONLY, ex. "finances,partenaires")
+ADMIN_ONLY = {x.strip() for x in os.environ.get("ADMIN_ONLY", "finances").split(",")} & set(FIELDS)
+if "partenaires" in ADMIN_ONLY:  # les transactions suivent leur onglet
+    ADMIN_ONLY.add("transactions")
 RANK = {"lecteur": 0, "contributeur": 1, "president": 2}
 USER_RE = re.compile(r"^[a-z0-9._-]{3,32}$")
 DUMMY_HASH = generate_password_hash("dummy")
@@ -104,6 +111,15 @@ class SqliteStore:
     def delete(self, col, rid):
         with self._c() as c:
             c.execute("DELETE FROM records WHERE collection=? AND id=?", (col, rid))
+
+    def get(self, col, rid):
+        with self._c() as c:
+            r = c.execute("SELECT data FROM records WHERE collection=? AND id=?", (col, rid)).fetchone()
+        return json.loads(r["data"]) if r else None
+
+    def delete_partner_tx(self, pid):
+        with self._c() as c:
+            c.execute("DELETE FROM records WHERE collection='transactions' AND json_extract(data,'$.partenaire')=?", (pid,))
 
     def replace_all(self, rows, by):
         with self._c() as c:  # une seule transaction
@@ -191,6 +207,15 @@ class PgStore:
     def delete(self, col, rid):
         with self.pool.connection() as c:
             c.execute("DELETE FROM records WHERE collection=%s AND id=%s", (col, rid))
+
+    def get(self, col, rid):
+        with self.pool.connection() as c:
+            r = c.execute("SELECT data FROM records WHERE collection=%s AND id=%s", (col, rid)).fetchone()
+        return r["data"] if r else None
+
+    def delete_partner_tx(self, pid):
+        with self.pool.connection() as c:
+            c.execute("DELETE FROM records WHERE collection='transactions' AND data->>'partenaire'=%s", (pid,))
 
     def replace_all(self, rows, by):
         with self.pool.connection() as c, c.transaction():
@@ -292,7 +317,7 @@ def login():
     session.clear()
     session.permanent = True
     session["u"] = u["username"]
-    return jsonify(username=u["username"], role=u["role"])
+    return jsonify(username=u["username"], role=u["role"], admin_only=sorted(ADMIN_ONLY))
 
 
 @app.post("/api/logout")
@@ -304,7 +329,7 @@ def logout():
 @app.get("/api/me")
 @need("lecteur")
 def me():
-    return jsonify(g.user)
+    return jsonify({**g.user, "admin_only": sorted(ADMIN_ONLY)})
 
 
 @app.post("/api/password")
@@ -333,14 +358,20 @@ def clean(col, d):
             except (TypeError, ValueError, OverflowError):
                 v = 0
         else:
-            v = str(v if v is not None else "")[:500]
+            v = str(v if v is not None else "")[: 2000 if k == "description" else 500]
         out[k] = v
+    if col == "projets":
+        img = out["image"].strip()
+        out["image"] = img if img.lower().startswith(("https://", "http://")) else ""
+        out["publie"] = "Oui" if out["publie"] == "Oui" else "Non"
     return out
 
 
 def check_col(col):
     if col not in FIELDS:
         raise ApiError("Collection inconnue", 404)
+    if col in ADMIN_ONLY and g.user["role"] != "president":
+        raise ApiError("Réservé à l'administrateur", 403)
 
 
 @app.get("/api/data")
@@ -348,7 +379,7 @@ def check_col(col):
 def all_data():
     out = {k: [] for k in FIELDS}
     for col, rid, data in store.records():
-        if col in out:
+        if col in out and (col not in ADMIN_ONLY or g.user["role"] == "president"):
             out[col].append({"id": rid, **data})
     return jsonify(out)
 
@@ -358,6 +389,10 @@ def all_data():
 def create(col):
     check_col(col)
     data, rid = clean(col, body()), uuid.uuid4().hex[:12]
+    if col == "transactions" and not data["partenaire"]:
+        raise ApiError("Partenaire manquant")
+    if col == "projets" and g.user["role"] != "president":
+        data["publie"] = "Non"  # seul l'administrateur publie
     store.add(col, rid, data, g.user["username"])
     return jsonify({"id": rid, **data}), 201
 
@@ -367,6 +402,10 @@ def create(col):
 def update(col, rid):
     check_col(col)
     data = clean(col, body())
+    if col == "transactions" and not data["partenaire"]:
+        raise ApiError("Partenaire manquant")
+    if col == "projets" and g.user["role"] != "president":
+        data["publie"] = (store.get(col, rid) or {}).get("publie", "Non")
     if not store.update(col, rid, data, g.user["username"]):
         raise ApiError("Ligne introuvable (supprimée par un autre utilisateur ?)", 404)
     return jsonify({"id": rid, **data})
@@ -377,6 +416,8 @@ def update(col, rid):
 def delete(col, rid):
     check_col(col)
     store.delete(col, rid)
+    if col == "partenaires":  # supprime aussi les transactions du partenaire
+        store.delete_partner_tx(rid)
     return jsonify(ok=True)
 
 
@@ -438,10 +479,40 @@ def delete_user(name):
 
 
 # ================================================================== pages
+@app.get("/api/public/projets")
+def public_projets():
+    """Projets publiés par l'administrateur : visibles sans connexion, champs non sensibles uniquement."""
+    out = []
+    for col, rid, d in store.records():
+        if col == "projets" and d.get("publie") == "Oui" and d.get("statut") != "Annulée":
+            out.append({"id": rid, **{k: d.get(k, "") for k in ("nom", "description", "lieu", "echeance", "statut", "image")}})
+    out.sort(key=lambda p: p["echeance"] or "9999")
+    r = jsonify(out)
+    r.headers["Cache-Control"] = "public, max-age=60"
+    return r
+
+
+@app.get("/projets")
+def public_page():
+    return send_from_directory("static", "public.html")
+
+
 @app.get("/health")
 def health():
     store.ping()
     return "ok"
+
+
+@app.get("/sw.js")
+def service_worker():
+    r = send_from_directory("static", "sw.js", mimetype="application/javascript")
+    r.headers["Cache-Control"] = "no-cache"
+    return r
+
+
+@app.get("/manifest.webmanifest")
+def manifest():
+    return send_from_directory("static", "manifest.webmanifest", mimetype="application/manifest+json")
 
 
 @app.get("/")
@@ -453,7 +524,7 @@ def index():
 def headers(r):
     r.headers["X-Content-Type-Options"] = "nosniff"
     r.headers["X-Frame-Options"] = "DENY"
-    if request.path.startswith("/api/") or request.path == "/":
+    if (request.path.startswith("/api/") or request.path == "/") and "Cache-Control" not in r.headers:
         r.headers["Cache-Control"] = "no-store"
     return r
 

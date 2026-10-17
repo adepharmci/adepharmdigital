@@ -43,3 +43,7 @@ puis mettez `COOKIE_SECURE=1`.
 
 ## Test rapide
 `GET /health` renvoie `ok` si le serveur joint la base.
+
+## Onglets réservés à l'administrateur
+Par défaut seul l'onglet **Finances** est caché aux autres rôles (et protégé côté serveur).
+Pour en cacher d'autres : variable `ADMIN_ONLY=finances,partenaires`.
