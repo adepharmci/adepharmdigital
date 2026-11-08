@@ -6,17 +6,17 @@
   les instances (Neon, Supabase, ...). Le serveur ne garde alors aucune donnée.
 """
 import json
+import mimetypes
 import os
 import re
 import secrets
 import sqlite3
-import threading
 import uuid
-import webbrowser
-from datetime import timedelta
+from datetime import datetime, timedelta
 from functools import wraps
+from urllib.parse import quote
 
-from flask import Flask, g, jsonify, request, send_from_directory, session
+from flask import Flask, Response, g, jsonify, request, send_from_directory, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -32,16 +32,31 @@ FIELDS = {
     "activites": {"nom": "t", "date": "t", "lieu": "t", "statut": "t", "presents": "n"},
     "partenaires": {"nom": "t", "type": "t", "contact": "t", "telephone": "t",
                     "email": "t", "statut": "t", "apport": "n"},
+    "courriers": {"objet": "t", "type": "t", "date": "t", "reference": "t",
+                  "correspondant": "t", "statut": "t"},
+    "reunions": {"titre": "t", "type": "t", "date": "t", "lieu": "t", "ordre": "t", "statut": "t"},
+    "ressources": {"titre": "t", "type": "t", "matiere": "t", "niveau": "t", "annee": "t",
+                   "auteur": "t", "description": "t"},
     "transactions": {"partenaire": "t", "date": "t", "type": "t", "montant": "n",
                      "mode": "t", "libelle": "t"},
     "projets": {"nom": "t", "responsable": "t", "echeance": "t", "statut": "t", "budget": "n",
                 "lieu": "t", "description": "t", "image": "t", "publie": "t"},
 }
-# Onglets réservés à l'administrateur (modifiable avec la variable ADMIN_ONLY, ex. "finances,partenaires")
-ADMIN_ONLY = {x.strip() for x in os.environ.get("ADMIN_ONLY", "finances").split(",")} & set(FIELDS)
-if "partenaires" in ADMIN_ONLY:  # les transactions suivent leur onglet
-    ADMIN_ONLY.add("transactions")
-RANK = {"lecteur": 0, "contributeur": 1, "president": 2}
+ADMIN_ONLY = {"finances"}  # visible par l'administrateur uniquement
+RANK = {"lecteur": 0, "contributeur": 1, "secretaire": 2, "president": 3}
+SG_ONLY = {"courriers", "reunions"}  # secrétariat général : secrétaire + administrateur
+FILE_EXT = {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "txt", "odt", "ods", "odp",
+            "png", "jpg", "jpeg", "webp", "zip"}
+MAX_UP = 8 * 1024 * 1024
+MODULES = (set(FIELDS) - {"transactions"}) | {"general"}
+
+
+def min_role(col):
+    return "president" if col in ADMIN_ONLY else "secretaire" if col in SG_ONLY else "lecteur"
+
+
+def allowed(col, role):
+    return RANK[role] >= RANK[min_role(col)]
 USER_RE = re.compile(r"^[a-z0-9._-]{3,32}$")
 DUMMY_HASH = generate_password_hash("dummy")
 
@@ -62,11 +77,16 @@ class SqliteStore:
         with self._c() as c:
             c.execute("""CREATE TABLE IF NOT EXISTS users (
                 username TEXT PRIMARY KEY, password_hash TEXT NOT NULL,
-                role TEXT NOT NULL CHECK (role IN ('president','contributeur','lecteur')))""")
+                role TEXT NOT NULL)""")
             c.execute("""CREATE TABLE IF NOT EXISTS records (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT, collection TEXT NOT NULL,
                 id TEXT NOT NULL, data TEXT NOT NULL, updated_by TEXT,
                 updated_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE (collection, id))""")
+            c.execute("""CREATE TABLE IF NOT EXISTS files (
+                id TEXT PRIMARY KEY, module TEXT NOT NULL, ref_id TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL, mime TEXT, size INTEGER, mandat TEXT, note TEXT, uploaded_by TEXT,
+                uploaded_at TEXT DEFAULT CURRENT_TIMESTAMP, removed INTEGER NOT NULL DEFAULT 0,
+                removed_by TEXT, data BLOB NOT NULL)""")
             if admin_hash and not c.execute("SELECT 1 FROM users LIMIT 1").fetchone():
                 c.execute("INSERT OR IGNORE INTO users VALUES (?,?, 'president')",
                           (admin_name, admin_hash))
@@ -112,6 +132,33 @@ class SqliteStore:
         with self._c() as c:
             c.execute("DELETE FROM records WHERE collection=? AND id=?", (col, rid))
 
+    def file_add(self, m, data):
+        with self._c() as c:
+            c.execute("INSERT INTO files (id,module,ref_id,name,mime,size,mandat,note,uploaded_by,data) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                      (m["id"], m["module"], m["ref_id"], m["name"], m["mime"], m["size"], m["mandat"], m["note"], m["by"], data))
+
+    def files(self, module=None, ref=None):
+        q, p = "SELECT id, module, ref_id, name, mime, size, mandat, note, uploaded_by, uploaded_at FROM files WHERE removed=0", []
+        if module:
+            q += " AND module=?"; p.append(module)
+        if ref is not None:
+            q += " AND ref_id=?"; p.append(ref)
+        with self._c() as c:
+            return [dict(r) for r in c.execute(q + " ORDER BY uploaded_at DESC", p)]
+
+    def file_get(self, fid):
+        with self._c() as c:
+            r = c.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
+        return dict(r) if r else None
+
+    def file_remove(self, fid, by):
+        with self._c() as c:
+            c.execute("UPDATE files SET removed=1, removed_by=? WHERE id=?", (by, fid))
+
+    def file_counts(self):
+        with self._c() as c:
+            return {(r[0], r[1]): r[2] for r in c.execute("SELECT module, ref_id, COUNT(*) FROM files WHERE removed=0 GROUP BY 1,2")}
+
     def get(self, col, rid):
         with self._c() as c:
             r = c.execute("SELECT data FROM records WHERE collection=? AND id=?", (col, rid)).fetchone()
@@ -123,7 +170,7 @@ class SqliteStore:
 
     def replace_all(self, rows, by):
         with self._c() as c:  # une seule transaction
-            c.execute("DELETE FROM records")
+            c.execute("DELETE FROM records WHERE collection <> 'config'")
             c.executemany("""INSERT INTO records (collection,id,data,updated_by) VALUES (?,?,?,?)
                              ON CONFLICT (collection,id) DO UPDATE SET data=excluded.data""",
                           [(a, b, json.dumps(d, ensure_ascii=False), by) for a, b, d in rows])
@@ -142,7 +189,7 @@ class PgStore:
         from psycopg_pool import ConnectionPool
         self.Jsonb = Jsonb
         self.pool = ConnectionPool(
-            url, min_size=1, max_size=int(os.environ.get("DB_POOL_MAX", "5")),
+            url, min_size=1, max_size=5,
             kwargs={"autocommit": True, "prepare_threshold": None, "row_factory": dict_row},
             check=ConnectionPool.check_connection,  # reconnecte si la base s'est endormie
             open=False)
@@ -154,12 +201,18 @@ class PgStore:
             try:
                 c.execute("""CREATE TABLE IF NOT EXISTS users (
                     username TEXT PRIMARY KEY, password_hash TEXT NOT NULL,
-                    role TEXT NOT NULL CHECK (role IN ('president','contributeur','lecteur')))""")
+                    role TEXT NOT NULL)""")
                 c.execute("""CREATE TABLE IF NOT EXISTS records (
                     collection TEXT NOT NULL, id TEXT NOT NULL, data JSONB NOT NULL,
                     seq BIGSERIAL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     updated_by TEXT, PRIMARY KEY (collection, id))""")
                 c.execute("CREATE INDEX IF NOT EXISTS records_seq_idx ON records (seq)")
+                c.execute("ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check")
+                c.execute("""CREATE TABLE IF NOT EXISTS files (
+                    id TEXT PRIMARY KEY, module TEXT NOT NULL, ref_id TEXT NOT NULL DEFAULT '',
+                    name TEXT NOT NULL, mime TEXT, size INTEGER, mandat TEXT, note TEXT, uploaded_by TEXT,
+                    uploaded_at TIMESTAMPTZ DEFAULT now(), removed INTEGER NOT NULL DEFAULT 0,
+                    removed_by TEXT, data BYTEA NOT NULL)""")
                 if admin_hash and not c.execute("SELECT 1 FROM users LIMIT 1").fetchone():
                     c.execute("INSERT INTO users VALUES (%s,%s,'president') ON CONFLICT DO NOTHING",
                               (admin_name, admin_hash))
@@ -208,6 +261,32 @@ class PgStore:
         with self.pool.connection() as c:
             c.execute("DELETE FROM records WHERE collection=%s AND id=%s", (col, rid))
 
+    def file_add(self, m, data):
+        with self.pool.connection() as c:
+            c.execute("INSERT INTO files (id,module,ref_id,name,mime,size,mandat,note,uploaded_by,data) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                      (m["id"], m["module"], m["ref_id"], m["name"], m["mime"], m["size"], m["mandat"], m["note"], m["by"], data))
+
+    def files(self, module=None, ref=None):
+        q, p = "SELECT id, module, ref_id, name, mime, size, mandat, note, uploaded_by, uploaded_at FROM files WHERE removed=0", []
+        if module:
+            q += " AND module=%s"; p.append(module)
+        if ref is not None:
+            q += " AND ref_id=%s"; p.append(ref)
+        with self.pool.connection() as c:
+            return c.execute(q + " ORDER BY uploaded_at DESC", p).fetchall()
+
+    def file_get(self, fid):
+        with self.pool.connection() as c:
+            return c.execute("SELECT * FROM files WHERE id=%s", (fid,)).fetchone()
+
+    def file_remove(self, fid, by):
+        with self.pool.connection() as c:
+            c.execute("UPDATE files SET removed=1, removed_by=%s WHERE id=%s", (by, fid))
+
+    def file_counts(self):
+        with self.pool.connection() as c:
+            return {(r["module"], r["ref_id"]): r["n"] for r in c.execute("SELECT module, ref_id, COUNT(*) AS n FROM files WHERE removed=0 GROUP BY 1,2")}
+
     def get(self, col, rid):
         with self.pool.connection() as c:
             r = c.execute("SELECT data FROM records WHERE collection=%s AND id=%s", (col, rid)).fetchone()
@@ -219,7 +298,7 @@ class PgStore:
 
     def replace_all(self, rows, by):
         with self.pool.connection() as c, c.transaction():
-            c.execute("DELETE FROM records")
+            c.execute("DELETE FROM records WHERE collection <> 'config'")
             with c.cursor() as cur:
                 cur.executemany("""INSERT INTO records (collection,id,data,updated_by) VALUES (%s,%s,%s,%s)
                                    ON CONFLICT (collection,id) DO UPDATE SET data=EXCLUDED.data""",
@@ -258,7 +337,8 @@ app.config.update(
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "0") == "1",
     PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
-    MAX_CONTENT_LENGTH=10 * 1024 * 1024,
+    MAX_CONTENT_LENGTH=12 * 1024 * 1024,
+    SEND_FILE_MAX_AGE_DEFAULT=0,
 )
 
 
@@ -317,7 +397,7 @@ def login():
     session.clear()
     session.permanent = True
     session["u"] = u["username"]
-    return jsonify(username=u["username"], role=u["role"], admin_only=sorted(ADMIN_ONLY))
+    return jsonify(username=u["username"], role=u["role"])
 
 
 @app.post("/api/logout")
@@ -329,7 +409,7 @@ def logout():
 @app.get("/api/me")
 @need("lecteur")
 def me():
-    return jsonify({**g.user, "admin_only": sorted(ADMIN_ONLY)})
+    return jsonify(g.user)
 
 
 @app.post("/api/password")
@@ -358,7 +438,7 @@ def clean(col, d):
             except (TypeError, ValueError, OverflowError):
                 v = 0
         else:
-            v = str(v if v is not None else "")[: 2000 if k == "description" else 500]
+            v = str(v if v is not None else "")[: 2000 if k in ("description", "ordre") else 500]
         out[k] = v
     if col == "projets":
         img = out["image"].strip()
@@ -370,8 +450,8 @@ def clean(col, d):
 def check_col(col):
     if col not in FIELDS:
         raise ApiError("Collection inconnue", 404)
-    if col in ADMIN_ONLY and g.user["role"] != "president":
-        raise ApiError("Réservé à l'administrateur", 403)
+    if not allowed(col, g.user["role"]):
+        raise ApiError("Droits insuffisants", 403)
 
 
 @app.get("/api/data")
@@ -379,8 +459,10 @@ def check_col(col):
 def all_data():
     out = {k: [] for k in FIELDS}
     for col, rid, data in store.records():
-        if col in out and (col not in ADMIN_ONLY or g.user["role"] == "president"):
+        if col in out and allowed(col, g.user["role"]):
             out[col].append({"id": rid, **data})
+    out["_files"] = {f"{m}:{r}": n for (m, r), n in store.file_counts().items() if allowed(m, g.user["role"])}
+    out["_mandat"] = current_mandat()
     return jsonify(out)
 
 
@@ -438,6 +520,82 @@ def restore():
 
 
 # ================================================================== utilisateurs (administrateur)
+# ================================================================== documents & archives
+def current_mandat():
+    return (store.get("config", "mandat") or {}).get("v") or f"Bureau {datetime.now().year}"
+
+
+@app.put("/api/mandat")
+@need("president")
+def set_mandat():
+    v = str(body().get("mandat", "")).strip()[:60]
+    if not v:
+        raise ApiError("Mandat vide")
+    (store.update if store.get("config", "mandat") else store.add)("config", "mandat", {"v": v}, g.user["username"])
+    return jsonify(mandat=v)
+
+
+@app.post("/api/files")
+@need("contributeur")
+def upload():
+    f, m = request.files.get("file"), request.form.get("module", "")
+    ref = request.form.get("ref_id", "")[:64]
+    if m not in MODULES:
+        raise ApiError("Module inconnu", 404)
+    if not allowed(m, g.user["role"]):
+        raise ApiError("Droits insuffisants", 403)
+    if not f or not f.filename:
+        raise ApiError("Aucun fichier")
+    name = os.path.basename(f.filename.replace("\\", "/"))[:150]
+    if "." not in name or name.rsplit(".", 1)[-1].lower() not in FILE_EXT:
+        raise ApiError("Type non autorisé (PDF, Word, Excel, PowerPoint, images, CSV, TXT, ZIP).")
+    data = f.read(MAX_UP + 1)
+    if not data:
+        raise ApiError("Fichier vide")
+    if len(data) > MAX_UP:
+        raise ApiError(f"Fichier trop volumineux (max {MAX_UP // 1048576} Mo).", 413)
+    if ref and m != "general" and store.get(m, ref) is None:
+        raise ApiError("Élément introuvable", 404)
+    meta = {"id": uuid.uuid4().hex[:16], "module": m, "ref_id": ref, "name": name, "size": len(data),
+            "mime": mimetypes.guess_type(name)[0] or "application/octet-stream",
+            "mandat": current_mandat(), "note": request.form.get("note", "")[:300], "by": g.user["username"]}
+    store.file_add(meta, data)
+    return jsonify(id=meta["id"], name=name), 201
+
+
+@app.get("/api/files")
+@need("lecteur")
+def list_files():
+    out = []
+    for r in store.files(request.args.get("module"), request.args.get("ref")):
+        if allowed(r["module"], g.user["role"]):
+            r["uploaded_at"] = str(r["uploaded_at"])[:16]
+            out.append(r)
+    return jsonify(out)
+
+
+@app.get("/api/files/<fid>")
+@need("lecteur")
+def download(fid):
+    f = store.file_get(fid)
+    if not f or f["removed"] or not allowed(f["module"], g.user["role"]):
+        raise ApiError("Document introuvable", 404)
+    ext = f["name"].rsplit(".", 1)[-1].lower()
+    inline = request.args.get("inline") == "1" and ext in ("pdf", "png", "jpg", "jpeg", "webp")
+    r = Response(bytes(f["data"]), mimetype=f["mime"] or "application/octet-stream")
+    r.headers["Content-Disposition"] = ("inline" if inline else "attachment") + "; filename*=UTF-8''" + quote(f["name"])
+    r.headers["Content-Security-Policy"] = "sandbox"
+    r.headers["Cache-Control"] = "private, no-store"
+    return r
+
+
+@app.delete("/api/files/<fid>")
+@need("president")
+def remove_file(fid):
+    store.file_remove(fid, g.user["username"])  # suppression « douce » : le fichier reste en base
+    return jsonify(ok=True)
+
+
 @app.get("/api/users")
 @need("president")
 def list_users():
@@ -530,17 +688,4 @@ def headers(r):
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "8000"))
-    if LOCAL:
-        url = f"http://127.0.0.1:{port}"
-        print("\n" + "=" * 58)
-        print(" ADEPHARM — MODE TEST LOCAL (données dans adepharm-local.db)")
-        print(f" Adresse      : {url}")
-        print(f" Identifiant  : {ADMIN_NAME}")
-        print(f" Mot de passe : {ADMIN_PW}   (changez-le dans « Sauvegarde »)")
-        print(" Pour arrêter : fermez cette fenêtre ou Ctrl+C")
-        print("=" * 58 + "\n")
-        threading.Timer(1.5, lambda: webbrowser.open(url)).start()
-        app.run(host="127.0.0.1", port=port)
-    else:
-        app.run(host="0.0.0.0", port=port)
+    app.run(port=int(os.environ.get("PORT", "8000")))
