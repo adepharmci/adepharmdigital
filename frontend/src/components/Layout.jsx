@@ -7,22 +7,30 @@ import { useTheme } from '../lib/theme';
 import { PAGES } from './icons';
 import { Logo, cx } from './ui';
 
-const MAIN = ['dash', 'membres', 'finances', 'activites', 'partenaires', 'projets', 'courriers', 'reunions', 'ressources', 'arc'];
+const MAIN = ['dash', 'val', 'membres', 'finances', 'activites', 'partenaires', 'projets', 'courriers', 'reunions', 'ressources', 'arc'];
+
+// Libellé d'une page selon la fonction : le trésorier « suit » ses demandes, le président les « valide »
+export const pageLabel = (k, me) => (k === 'val' && me.role === 'tresorier' ? 'Suivi des validations' : PAGES[k].label);
 
 export function Sidebar({ me, tab, go, open, onClose }) {
-  const { logo } = useData();
+  const { logo, notif } = useData();
   const role = me.role;
-  const main = MAIN.filter((k) => !hidden(k, role));
-  const admin = role === 'president' ? ['aud', 'usr', 'set', 'sav'] : ['sav'];
+  const main = MAIN.filter((k) => !hidden(k, role) && (k !== 'val' || ['president', 'tresorier'].includes(role) || me.decider));
+  const admin = role === 'president' ? ['gov', 'aud', 'usr', 'vault', 'set', 'sav'] : ['sav'];
+  // pastille : demandes à traiter (président / délégué) ou décisions non lues (trésorier)
+  const badge = (k) => (k !== 'val' ? 0 : role === 'tresorier' ? notif.items.filter((n) => !n.read_at && n.kind.startsWith('validation')).length : notif.pending);
   const Item = ({ k }) => {
-    const { icon: Icon, label } = PAGES[k];
+    const { icon: Icon } = PAGES[k];
+    const label = pageLabel(k, me);
+    const nb = badge(k);
     const on = tab === k;
     return (
       <button onClick={() => { go(k); onClose(); }}
         className={cx('group flex w-full cursor-pointer items-center gap-3 rounded-2xl px-4 py-2.5 text-left text-[15px] font-medium transition',
           on ? 'bg-brand-500 text-white shadow-lg shadow-brand-500/40' : 'text-blue-100/80 hover:bg-white/10 hover:text-white')}>
         <Icon className={cx('size-5 shrink-0 transition', !on && 'group-hover:scale-110')} />
-        <span className="truncate">{label}</span>
+        <span className="min-w-0 flex-1 truncate">{label}</span>
+        {nb > 0 && <span className="grid min-w-5 place-items-center rounded-full bg-red-500 px-1.5 text-[11px] font-bold text-white">{nb}</span>}
       </button>
     );
   };
@@ -111,8 +119,11 @@ function GlobalSearch({ role, go }) {
   );
 }
 
+const NOTIF_STYLE = { validation_demande: 'bg-amber-500', validation_approuvee: 'bg-emerald-500', validation_refusee: 'bg-red-500', financiere: 'bg-violet-500', delegation: 'bg-blue-500', mandat: 'bg-brand-500' };
+const ago = (n) => { const d = Math.max(0, Date.now() / 1000 - n); return d < 90 ? 'à l’instant' : d < 3600 ? `il y a ${Math.round(d / 60)} min` : d < 86400 ? `il y a ${Math.round(d / 3600)} h` : new Date(n * 1000).toLocaleDateString('fr-FR'); };
+
 function Bell_({ me, go }) {
-  const { D } = useData();
+  const { D, notif, markRead } = useData();
   const [open, setOpen] = useState(false);
   const ref = useRef(null);
   useOutside(ref, () => setOpen(false));
@@ -129,22 +140,40 @@ function Bell_({ me, go }) {
   }
   const a = D.activites.filter((x) => x.date >= today && x.date <= in7 && ['Prévue', 'Confirmée'].includes(x.statut)).length;
   if (a) items.push([`${a} activité${a > 1 ? 's' : ''} dans les 7 jours`, 'activites']);
+  const open_ = (n) => {
+    if (!n.read_at) markRead(n.id);
+    setOpen(false);
+    if (n.ref_type === 'validation') go('val', { vid: n.ref_id });
+    else if (n.ref_type === 'finances') go('finances');
+    else go(me.role === 'president' ? 'gov' : 'val');
+  };
+  const total = notif.unread + items.length;
   return (
     <div ref={ref} className="relative">
       <button className="icon-btn relative size-11" onClick={() => setOpen((o) => !o)} aria-label="Notifications">
         <Bell className="size-6" />
-        {items.length > 0 && <span className="absolute top-1 right-1 grid size-5 place-items-center rounded-full bg-red-500 text-[11px] font-bold text-white ring-2 ring-white dark:ring-night-950">{items.length}</span>}
+        {total > 0 && <span className="absolute top-1 right-1 grid min-w-5 place-items-center rounded-full bg-red-500 px-1 text-[11px] font-bold text-white ring-2 ring-white dark:ring-night-950">{total}</span>}
       </button>
       <AnimatePresence>
         {open && (
-          <motion.div initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} className="card absolute right-0 z-30 mt-2 w-72 p-2">
-            <p className="px-3 py-2 text-xs font-semibold tracking-wider text-slate-400 uppercase">Notifications</p>
+          <motion.div initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} className="card absolute right-0 z-30 mt-2 max-h-[70vh] w-80 overflow-y-auto p-2">
+            <div className="flex items-center justify-between px-3 py-2">
+              <p className="text-xs font-semibold tracking-wider text-slate-400 uppercase">Notifications</p>
+              {notif.unread > 0 && <button className="cursor-pointer text-xs font-semibold text-brand-500 hover:underline" onClick={() => markRead()}>Tout marquer comme lu</button>}
+            </div>
+            {notif.items.slice(0, 8).map((n) => (
+              <button key={n.id} onClick={() => open_(n)} className={cx('flex w-full cursor-pointer items-start gap-3 rounded-xl px-3 py-2.5 text-left text-sm hover:bg-brand-50 dark:hover:bg-night-700', !n.read_at && 'bg-brand-50/60 dark:bg-night-700/40')}>
+                <span className={cx('mt-1.5 size-2 shrink-0 rounded-full', n.read_at ? 'bg-slate-300 dark:bg-night-700' : NOTIF_STYLE[n.kind] || 'bg-brand-500')} />
+                <span className="min-w-0"><span className={cx('block truncate', !n.read_at && 'font-bold')}>{n.title}</span><span className="block truncate text-xs text-slate-500">{n.body}</span><span className="text-[11px] text-slate-400">{ago(n.created_at)}</span></span>
+              </button>
+            ))}
             {items.map(([t, k]) => (
               <button key={k} onClick={() => { go(k); setOpen(false); }} className="flex w-full cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm hover:bg-brand-50 dark:hover:bg-night-700">
                 <span className="size-2 rounded-full bg-brand-500" />{t}
               </button>
             ))}
-            {!items.length && <p className="px-3 py-4 text-center text-sm text-slate-400">Rien à signaler 🎉</p>}
+            {!notif.items.length && !items.length && <p className="px-3 py-4 text-center text-sm text-slate-400">Rien à signaler 🎉</p>}
+            {(me.role === 'tresorier' || me.decider) && <button onClick={() => { go('val'); setOpen(false); }} className="mt-1 w-full cursor-pointer rounded-xl px-3 py-2 text-center text-xs font-semibold text-brand-500 hover:bg-brand-50 dark:hover:bg-night-700">Ouvrir {pageLabel('val', me)} →</button>}
           </motion.div>
         )}
       </AnimatePresence>

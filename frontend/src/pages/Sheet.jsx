@@ -1,11 +1,12 @@
 import { useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
-import { Globe, EyeOff, Paperclip, Pencil, Plus, Search, Trash2 } from 'lucide-react';
+import { Globe, EyeOff, Lock, ShieldCheck, Paperclip, Pencil, Plus, Search, Trash2 } from 'lucide-react';
 import { Banknote, Coins, Handshake, Wallet } from 'lucide-react';
 import { DEF, dfr, fmt, todayStr } from '../lib/config';
 import { useData } from '../lib/data';
 import { PAGES } from '../components/icons';
 import DocsModal from '../components/DocsModal';
+import ValidationForm from '../components/ValidationForm';
 import { Badge, Chips, Empty, Field, FieldInput, Modal, PageHero, Progress, StatCard, cx, useToast } from '../components/ui';
 
 export const psum = (T, type) => T.filter((t) => t.type === type).reduce((s, t) => s + (+t.montant || 0), 0);
@@ -17,7 +18,12 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
   const { D, FC, add, set, del } = useData();
   const toast = useToast();
   const [title, fields] = DEF[tab];
-  const role = me.role, can = role !== 'lecteur', isPres = role === 'president';
+  const role = me.role, isPres = role === 'president';
+  const isFin = tab === 'finances';
+  // Trésorerie : le trésorier la tient, le président la supervise (consultation + validation, sans modification directe)
+  const can = isFin ? !!me.finance_write : role !== 'lecteur';
+  const canDel = isFin ? !!me.finance_write : isPres;
+  const [vform, setVform] = useState(null);
   const isPartner = tab === 'partenaires';
   const [q, setQ] = useState(initialQ);
   const [sf, setSf] = useState('');
@@ -49,13 +55,25 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
       if (tab === 'projets' && before?.publie === 'Oui' && saved.publie !== 'Oui') toast('Projet modifié : il est retiré du site public jusqu’à validation du président.');
       else toast(form.id ? 'Modifications enregistrées.' : 'Ajouté avec succès.');
       setForm(null);
-    } catch (x) { toast('Enregistrement refusé : ' + x.message, 'err'); }
+    } catch (x) {
+      if (x.data?.needs_validation) {  // au-delà du seuil / opération validée : on bascule vers une demande au président
+        toast(x.message, 'err');
+        setVform({ kind: x.data.needs_validation, target: x.data.target || '', data: { ...o } });
+        setForm(null);
+      } else toast('Enregistrement refusé : ' + x.message, 'err');
+    }
     setBusy(false);
   };
   const remove = async (row) => {
+    if (isFin && row._val) { setVform({ kind: 'annulation', target: row.id }); return; }
     if (!confirm(isPartner ? 'Supprimer ce partenaire et toutes ses transactions ?' : 'Supprimer cette ligne ?')) return;
-    try { await del(tab, row.id); toast('Supprimé.'); } catch (x) { toast('Suppression refusée : ' + x.message, 'err'); }
+    try { await del(tab, row.id); toast('Supprimé.'); }
+    catch (x) {
+      if (x.data?.needs_validation) setVform({ kind: x.data.needs_validation, target: x.data.target || row.id });
+      else toast('Suppression refusée : ' + x.message, 'err');
+    }
   };
+  const editRow = (row) => { if (isFin && row._val) setVform({ kind: 'modification', target: row.id }); else openForm(row); };
   const togglePublish = async (r) => {
     try { await set('projets', r.id, { ...r, publie: r.publie === 'Oui' ? 'Non' : 'Oui' }); toast(r.publie === 'Oui' ? 'Projet retiré du site public.' : 'Projet publié sur le site public.'); }
     catch (x) { toast(x.message, 'err'); }
@@ -68,7 +86,7 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
     if (k === 'publie') return v === 'Oui' ? <Badge value="Publié" t="green" /> : <span className="text-slate-400">—</span>;
     if (k === 'avancement') return <div className="w-36"><Progress value={+v || 0} /></div>;
     if (Array.isArray(ty)) return <Badge value={v} />;
-    if (tab === 'finances' && k === 'montant') return <b className={x.type === 'Recette' ? 'text-emerald-600' : 'text-red-600'}>{x.type === 'Recette' ? '+' : '−'}{fmt(v)}</b>;
+    if (tab === 'finances' && k === 'montant') return <span className="inline-flex items-center gap-1.5"><b className={x.type === 'Recette' ? 'text-emerald-600' : 'text-red-600'}>{x.type === 'Recette' ? '+' : '−'}{fmt(v)}</b>{x._val && <span title="Validée par le président"><Lock className="size-3.5 text-brand-500" /></span>}</span>;
     if (ty === 'n') return fmt(v);
     if (ty === 'd') return dfr(v);
     if (isPartner && k === 'nom') return <button className="cursor-pointer font-semibold text-brand-500 hover:underline" onClick={() => go('partenaires', { pid: x.id })}>{v}</button>;
@@ -79,8 +97,15 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
   return (
     <div>
       <PageHero icon={P.icon} title={title} subtitle={P.sub}>
+        {isFin && role === 'tresorier' && <button className="btn bg-white/15 text-white ring-1 ring-white/30 hover:bg-white/25" onClick={() => setVform({})}><ShieldCheck className="size-4" />Demande de validation</button>}
         {can && <button className="btn bg-white text-brand-600 shadow-lg hover:bg-blue-50" onClick={() => openForm(null)}><Plus className="size-4" />Ajouter</button>}
       </PageHero>
+      {isFin && !me.finance_write && (
+        <p className="mb-4 flex items-center gap-2 rounded-2xl bg-brand-50 p-3 text-sm text-brand-700 dark:bg-brand-500/10 dark:text-brand-300"><ShieldCheck className="size-4 shrink-0" />Supervision : vous consultez la trésorerie. Les opérations sont saisies par le trésorier ; vous validez ses demandes dans « Notifications & validations ».</p>
+      )}
+      {isFin && me.finance_write && role === 'tresorier' && (
+        <p className="mb-4 flex items-center gap-2 rounded-2xl bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-500/10 dark:text-amber-300"><Lock className="size-4 shrink-0" />Les dépenses au-delà du seuil de validation, et toute modification d’une opération validée, passent par une demande au président.</p>
+      )}
 
       {isPartner && (
         <div className="mb-6 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
@@ -114,9 +139,9 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
                 <td className="td"><button className="btn btn-ghost btn-sm" onClick={() => setDocs(x)}><Paperclip className="size-3.5" />{FC[tab + ':' + x.id] || 0}</button></td>
                 {can && (
                   <td className="td sticky-act"><div className="flex items-center justify-end gap-1">
-                    <button className="icon-btn" onClick={() => openForm(x)} title="Modifier"><Pencil className="size-4" /></button>
+                    <button className="icon-btn" onClick={() => editRow(x)} title={isFin && x._val ? 'Demander une modification' : 'Modifier'}><Pencil className="size-4" /></button>
                     {tab === 'projets' && isPres && <button className="icon-btn" onClick={() => togglePublish(x)} title={x.publie === 'Oui' ? 'Retirer du site' : 'Publier sur le site'}>{x.publie === 'Oui' ? <EyeOff className="size-4" /> : <Globe className="size-4" />}</button>}
-                    {isPres && <button className="icon-btn hover:!text-red-600" onClick={() => remove(x)} title="Supprimer"><Trash2 className="size-4" /></button>}
+                    {canDel && <button className="icon-btn hover:!text-red-600" onClick={() => remove(x)} title={isFin && x._val ? 'Demander l’annulation' : 'Supprimer'}><Trash2 className="size-4" /></button>}
                   </div></td>
                 )}
               </tr>
@@ -142,6 +167,7 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
           </form>
         )}
       </Modal>
+      {vform && <ValidationForm preset={vform} onClose={() => setVform(null)} onDone={() => go('val')} />}
       {docs && <DocsModal module={tab} refId={docs.id} title={docs[first] || 'Documents'} me={me} onClose={() => setDocs(null)} />}
     </div>
   );

@@ -1,6 +1,6 @@
 import {
   Archive, Briefcase, CalendarDays, ClipboardList, Coins, DatabaseBackup, FolderOpen, Handshake,
-  LayoutDashboard, Library, Mail, ScrollText, Settings, UserCog, Users,
+  KeyRound, Landmark, LayoutDashboard, Library, Mail, ScrollText, Settings, ShieldCheck, UserCog, Users,
 } from 'lucide-react';
 
 // Icône, libellé et sous-titre de chaque page
@@ -17,6 +17,9 @@ export const PAGES = {
   arc: { icon: Archive, label: 'Archives', sub: 'Tous les documents, conservés de bureau en bureau.' },
   aud: { icon: ScrollText, label: 'Audit', sub: 'Journal des actions effectuées dans le logiciel.' },
   usr: { icon: UserCog, label: 'Utilisateurs', sub: 'Comptes, rôles et mots de passe.' },
+  val: { icon: ShieldCheck, label: 'Validations', sub: 'Demandes de la trésorerie à valider, décisions et suivi.' },
+  gov: { icon: Landmark, label: 'Mandat & gouvernance', sub: 'Bureau en fonction, règles de validation et délégation.' },
+  vault: { icon: KeyRound, label: 'Accès des chaînes', sub: 'Mots de passe de YouTube, TikTok, WhatsApp, Facebook, Gmail… dans un coffre chiffré.' },
   set: { icon: Settings, label: 'Paramètres', sub: 'Personnalisez le logiciel : logo et apparence.' },
   sav: { icon: DatabaseBackup, label: 'Sauvegarde & accès', sub: 'Copie de sécurité des données et mot de passe.' },
   _work: { icon: Briefcase, label: '' },

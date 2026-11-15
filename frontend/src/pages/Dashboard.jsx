@@ -3,7 +3,7 @@ import { motion } from 'framer-motion';
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import {
   ArrowRight, CalendarDays, CalendarPlus, ChevronRight, ClipboardCheck, Coins, FileUp, FolderOpen, Handshake, Library,
-  Mail, Megaphone, UserPlus, Users, Zap, GraduationCap, Pill, HeartPulse, BarChart3, PieChart as PieIcon, Briefcase,
+  Landmark, Mail, Megaphone, ShieldCheck, UserPlus, Users, Zap, GraduationCap, Pill, HeartPulse, BarChart3, PieChart as PieIcon, Briefcase,
 } from 'lucide-react';
 import { DEF, displayName, fmt, hidden, salutation, todayStr, when } from '../lib/config';
 import { useData } from '../lib/data';
@@ -12,6 +12,7 @@ import { Empty, Progress, StatCard, cx } from '../components/ui';
 
 const PORTAL = {
   president: ['Portail exécutif ADEPHARM', 'Une vision claire de vos équipes, finances et projets.'],
+  tresorier: ['Espace Trésorerie', 'Recettes, dépenses et demandes de validation au président.'],
   secretaire: ['Portail du Secrétariat Général', 'Courriers, procès-verbaux et archives : la mémoire de l’association.'],
   contributeur: ['Espace de travail', 'Saisissez les données de l’association et déposez vos documents.'],
   lecteur: ['Espace de consultation', 'Consultez les données et les documents de l’association.'],
@@ -59,7 +60,7 @@ function CardTitle({ icon: Icon, color = 'text-brand-500', children, action, onA
 const rise = (i) => ({ initial: { opacity: 0, y: 18 }, animate: { opacity: 1, y: 0 }, transition: { delay: 0.1 + i * 0.07, duration: 0.45 } });
 
 export default function Dashboard({ me, go }) {
-  const { D, recent } = useData();
+  const { D, recent, notif, mandate } = useData();
   const { dark } = useTheme();
   const role = me.role;
   const noFin = hidden('finances', role);
@@ -100,7 +101,7 @@ export default function Dashboard({ me, go }) {
   const canWrite = role !== 'lecteur';
   const actions = [
     canWrite && ['Ajouter un membre', UserPlus, 'from-blue-600 to-blue-800 shadow-blue-600/30', 'membres'],
-    role === 'president' && ['Enregistrer une recette', Coins, 'from-emerald-500 to-emerald-700 shadow-emerald-600/30', 'finances'],
+    me.finance_write && ['Enregistrer une recette', Coins, 'from-emerald-500 to-emerald-700 shadow-emerald-600/30', 'finances'],
     canWrite && ['Planifier une activité', CalendarPlus, 'from-violet-600 to-purple-800 shadow-violet-600/30', 'activites'],
     canWrite && ['Déposer un document', FileUp, 'from-sky-500 to-cyan-600 shadow-sky-600/30', 'arc'],
   ].filter(Boolean);
@@ -127,6 +128,26 @@ export default function Dashboard({ me, go }) {
           </div>
         </div>
       </motion.div>
+
+      {/* Alertes de gouvernance */}
+      {me.decider && notif.pending > 0 && (
+        <motion.button initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} onClick={() => go('val')} className="flex w-full cursor-pointer items-center gap-3 rounded-2xl border border-amber-300 bg-amber-50 p-4 text-left text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200">
+          <ShieldCheck className="size-6 shrink-0" /><span className="flex-1 font-semibold">{notif.pending} demande{notif.pending > 1 ? 's' : ''} de validation en attente de votre décision</span><ArrowRight className="size-5" />
+        </motion.button>
+      )}
+      {role === 'tresorier' && notif.pending > 0 && (
+        <button onClick={() => go('val')} className="flex w-full cursor-pointer items-center gap-3 rounded-2xl border border-brand-200 bg-brand-50 p-4 text-left text-brand-800 dark:border-brand-500/40 dark:bg-brand-500/10 dark:text-brand-300">
+          <ShieldCheck className="size-6 shrink-0" /><span className="flex-1 font-semibold">{notif.pending} demande{notif.pending > 1 ? 's' : ''} en attente de la décision du président</span><ArrowRight className="size-5" />
+        </button>
+      )}
+      {role === 'president' && !mandate && (
+        <button onClick={() => go('gov')} className="flex w-full cursor-pointer items-center gap-3 rounded-2xl border border-slate-200 bg-white p-4 text-left dark:border-night-700 dark:bg-night-800">
+          <Landmark className="size-6 shrink-0 text-brand-500" /><span className="flex-1"><b>Aucun mandat défini.</b> Installez le bureau pour associer le président et le trésorier à un même mandat.</span><ArrowRight className="size-5" />
+        </button>
+      )}
+      {mandate && mandate.end_date < todayStr() && ['president', 'tresorier'].includes(role) && (
+        <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 text-sm font-semibold text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200">Le mandat « {mandate.reference} » est arrivé à échéance : le président doit renouveler le bureau (Mandat & gouvernance).</div>
+      )}
 
       {/* Chiffres clés */}
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">

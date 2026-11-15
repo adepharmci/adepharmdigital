@@ -10,8 +10,8 @@ export const DEF = {
   reunions: ['Réunions & PV', [['titre', 'Réunion', 't'], ['type', 'Type', ['Assemblée générale', 'Bureau exécutif', 'Commission', 'Autre']], ['date', 'Date', 'd'], ['lieu', 'Lieu', 't'], ['ordre', 'Ordre du jour / décisions', 'x'], ['statut', 'Statut du PV', ['À rédiger', 'Rédigé', 'Validé', 'Archivé']]]],
 };
 
-export const ROLES = { president: 'Président', secretaire: 'Secrétaire général', contributeur: 'Contributeur (saisie)', lecteur: 'Lecteur (consultation)' };
-export const ROLE_OPTIONS = [['lecteur', 'Lecteur'], ['contributeur', 'Contributeur'], ['secretaire', 'Secrétaire général'], ['president', 'Président (administrateur)']];
+export const ROLES = { president: 'Président', tresorier: 'Trésorier', secretaire: 'Secrétaire général', contributeur: 'Contributeur (saisie)', lecteur: 'Lecteur (consultation)' };
+export const ROLE_OPTIONS = [['lecteur', 'Lecteur'], ['contributeur', 'Contributeur'], ['secretaire', 'Secrétaire général'], ['tresorier', 'Trésorier'], ['president', 'Président (administrateur)']];
 
 export const EMPTY = { membres: [], finances: [], activites: [], partenaires: [], transactions: [], projets: [], courriers: [], reunions: [], ressources: [] };
 
@@ -23,7 +23,8 @@ export const ACCEPT = '.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.txt,.odt,.ods
 
 // Modules masqués selon le rôle (même logique que le serveur)
 export const hidden = (k, role) =>
-  role !== 'president' && (k === 'finances' || (['courriers', 'reunions'].includes(k) && role !== 'secretaire'));
+  (k === 'finances' && !['president', 'tresorier'].includes(role)) ||
+  (['courriers', 'reunions'].includes(k) && !['president', 'secretaire'].includes(role));
 
 // ---------- utilitaires ----------
 export const fmt = (n) => (+n || 0).toLocaleString('fr-FR');
@@ -62,3 +63,16 @@ const AMBER = ['À traiter', 'À rédiger', 'À planifier', 'En attente', 'Repor
 const RED = ['Annulée', 'Inactif', 'Dépense', 'Paiement versé'];
 export const tone = (v) =>
   GREEN.includes(v) ? 'green' : BLUE.includes(v) ? 'blue' : AMBER.includes(v) ? 'amber' : RED.includes(v) ? 'red' : 'gray';
+
+export const KINDS = {
+  depense: 'Dépense au-delà du seuil',
+  modification: 'Modification d’une opération validée',
+  annulation: 'Annulation d’une opération',
+  exceptionnelle: 'Opération exceptionnelle',
+};
+export const VSTATUS = {
+  brouillon: ['Brouillon', 'gray'], en_attente: ['En attente', 'amber'], approuvee: ['Approuvée', 'green'],
+  refusee: ['Refusée', 'red'], annulee: ['Annulée', 'gray'],
+};
+export const ts = (n) => (n ? new Date(n * 1000).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : '—');
+export const FIN_MODES = ['Espèces', 'Orange Money', 'MTN Money', 'Wave', 'Virement', 'Chèque'];

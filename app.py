@@ -16,6 +16,7 @@ import secrets
 import sqlite3
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from functools import wraps
@@ -52,7 +53,7 @@ FIELDS = {
                 "lieu": "t", "description": "t", "image": "t", "publie": "t"},
 }
 ADMIN_ONLY = {"finances"}  # visible par l'administrateur uniquement
-RANK = {"lecteur": 0, "contributeur": 1, "secretaire": 2, "president": 3}
+RANK = {"lecteur": 0, "contributeur": 1, "tresorier": 1, "secretaire": 2, "president": 3}  # le trésorier = contributeur + trésorerie
 SG_ONLY = {"courriers", "reunions"}  # secrétariat général : secrétaire + administrateur
 FILE_EXT = {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "txt", "odt", "ods", "odp",
             "png", "jpg", "jpeg", "webp", "zip"}
@@ -79,7 +80,7 @@ ENUMS = {
 PUBLIC_FIELDS = ("nom", "description", "lieu", "echeance", "statut", "image")  # visibles sur le site public
 COMMON_PW = {"12345678", "123456789", "1234567890", "azerty123", "azertyuiop1", "qwerty123", "password1",
              "motdepasse1", "admin1234", "admin12345", "adepharm1", "adepharm123", "adepharm2026", "abcd1234"}
-MODULES = (set(FIELDS) - {"transactions"}) | {"general"}
+MODULES = (set(FIELDS) - {"transactions"}) | {"general", "validations"}
 
 
 def min_role(col):
@@ -87,17 +88,246 @@ def min_role(col):
 
 
 def allowed(col, role):
+    if col in ("finances", "validations"):  # trésorerie : le trésorier la gère, le président la supervise
+        return role in ("president", "tresorier")
     return RANK[role] >= RANK[min_role(col)]
 USER_RE = re.compile(r"^[a-z0-9._-]{3,32}$")
 DUMMY_HASH = generate_password_hash("dummy")
 
 
 # ================================================================== stockage
-class SqliteStore:
+# ================================================================== gouvernance : mandats, validations, notifications
+GOV_DDL = [
+    """CREATE TABLE IF NOT EXISTS mandates (id TEXT PRIMARY KEY, reference TEXT NOT NULL, start_date TEXT, end_date TEXT,
+       status TEXT NOT NULL, president TEXT NOT NULL, treasurer TEXT NOT NULL, created_at {BIG}, created_by TEXT,
+       closed_at {BIG}, closed_by TEXT)""",
+    """CREATE TABLE IF NOT EXISTS validations (id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL, title TEXT,
+       amount {NUM} DEFAULT 0, category TEXT, payload TEXT NOT NULL, requested_by TEXT NOT NULL, created_at {BIG},
+       submitted_at {BIG}, decided_by TEXT, decided_at {BIG}, reason TEXT, via_delegation TEXT, target_id TEXT, mandate_id TEXT)""",
+    """CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, username TEXT NOT NULL, kind TEXT NOT NULL, title TEXT,
+       body TEXT, ref_type TEXT, ref_id TEXT, created_at {BIG}, read_at {BIG})""",
+    "CREATE INDEX IF NOT EXISTS notif_user_idx ON notifications (username, created_at)",
+    """CREATE TABLE IF NOT EXISTS vault (id TEXT PRIMARY KEY, platform TEXT NOT NULL, label TEXT NOT NULL, login TEXT, url TEXT,
+       recovery TEXT, secret_enc TEXT NOT NULL, notes_enc TEXT, created_by TEXT, created_at {BIG}, updated_by TEXT, updated_at {BIG})""",
+    """CREATE TABLE IF NOT EXISTS delegations (id TEXT PRIMARY KEY, delegate TEXT NOT NULL, starts_at {BIG}, ends_at {BIG},
+       reason TEXT, created_by TEXT, created_at {BIG}, revoked_at {BIG}, revoked_by TEXT)""",
+]
+
+
+class GovMixin:
+    """Requêtes de gouvernance, communes à SQLite et PostgreSQL. Les opérations sensibles sont atomiques (une transaction)."""
+
+    def gov_init(self):
+        with self._tx() as c:
+            for ddl in GOV_DDL:
+                c.execute(ddl.format(BIG=self.BIG, NUM=self.NUM))
+
+    def _rows(self, sql, params=()):
+        with self._tx() as c:
+            return [dict(r) for r in c.execute(self.Q(sql), params).fetchall()]
+
+    def _one(self, sql, params=()):
+        r = self._rows(sql, params)
+        return r[0] if r else None
+
+    @staticmethod
+    def _load(row):
+        if row and isinstance(row.get("payload"), str):
+            row["payload"] = json.loads(row["payload"])
+        return row
+
+    # --- comptes
+    def users_by_role(self, role):
+        return [r["username"] for r in self._rows("SELECT username FROM users WHERE role=? ORDER BY username", (role,))]
+
+    # --- notifications (persistantes : conservées jusqu'à lecture, même si la personne est déconnectée)
+    def _notify(self, c, users, kind, title, body, ref_type, ref_id, now):
+        for u in dict.fromkeys(users):
+            c.execute(self.Q("INSERT INTO notifications (id,username,kind,title,body,ref_type,ref_id,created_at) VALUES (?,?,?,?,?,?,?,?)"),
+                      (f"{time.time_ns():020d}{uuid.uuid4().hex[:4]}", u, kind, title, body, ref_type, ref_id, now))
+
+    def notify(self, users, kind, title, body="", ref_type="", ref_id="", now=None):
+        with self._tx() as c:
+            self._notify(c, users, kind, title, body, ref_type, ref_id, now or int(time.time()))
+
+    def notif_list(self, user, limit=80):
+        return self._rows("SELECT * FROM notifications WHERE username=? ORDER BY id DESC LIMIT ?", (user, limit))
+
+    def notif_unread(self, user):
+        return self._one("SELECT COUNT(*) AS n FROM notifications WHERE username=? AND read_at IS NULL", (user,))["n"]
+
+    def notif_mark(self, user, nid, now):
+        with self._tx() as c:
+            c.execute(self.Q("UPDATE notifications SET read_at=? WHERE username=? AND read_at IS NULL" + (" AND id=?" if nid else "")),
+                      (now, user) + ((nid,) if nid else ()))
+
+    # --- mandats
+    def mandates(self):
+        return self._rows("SELECT * FROM mandates ORDER BY start_date DESC, created_at DESC")
+
+    def mandate_active(self):
+        return self._one("SELECT * FROM mandates WHERE status='en_cours' ORDER BY start_date DESC, created_at DESC")
+
+    def mandate_install(self, m, by, now, roles, notes):
+        """Clôture le mandat en cours et installe le nouveau bureau, en une seule transaction."""
+        with self._tx() as c:
+            q = self.Q
+            if c.execute(q("SELECT COUNT(*) AS n FROM validations WHERE status='en_attente'")).fetchone()["n"]:
+                raise ValueError("pending")
+            c.execute(q("UPDATE mandates SET status='clos', closed_at=?, closed_by=? WHERE status='en_cours'"), (now, by))
+            c.execute(q("UPDATE validations SET status='annulee', reason='Brouillon abandonné : fin de mandat' WHERE status='brouillon'"))
+            c.execute(q("UPDATE delegations SET revoked_at=?, revoked_by=? WHERE revoked_at IS NULL"), (now, by))
+            c.execute(q("""INSERT INTO mandates (id,reference,start_date,end_date,status,president,treasurer,created_at,created_by)
+                           VALUES (?,?,?,?,'en_cours',?,?,?,?)"""),
+                      (m["id"], m["reference"], m["start_date"], m["end_date"], m["president"], m["treasurer"], now, by))
+            for u, r in roles:
+                c.execute(q("UPDATE users SET role=? WHERE username=?"), (r, u))
+            for users, kind, title, body in notes:
+                self._notify(c, users, kind, title, body, "mandate", m["id"], now)
+
+    # --- demandes de validation
+    def val_create(self, v):
+        with self._tx() as c:
+            c.execute(self.Q("""INSERT INTO validations (id,kind,status,title,amount,category,payload,requested_by,created_at,mandate_id)
+                                VALUES (?,?,'brouillon',?,?,?,?,?,?,?)"""),
+                      (v["id"], v["kind"], v["title"], v["amount"], v["category"], json.dumps(v["payload"], ensure_ascii=False),
+                       v["by"], v["now"], v.get("mandate_id")))
+
+    def val_get(self, vid):
+        return self._load(self._one("SELECT * FROM validations WHERE id=?", (vid,)))
+
+    def val_list(self, user=None, statuses=None):
+        where, p = [], []
+        if user:
+            where.append("requested_by=?"); p.append(user)
+        if statuses:
+            where.append("status IN (%s)" % ",".join("?" * len(statuses))); p += list(statuses)
+        sql = "SELECT * FROM validations" + (" WHERE " + " AND ".join(where) if where else "") + \
+              " ORDER BY COALESCE(submitted_at, created_at) DESC"
+        return [self._load(r) for r in self._rows(sql, tuple(p))]
+
+    def val_pending(self):
+        return self._one("SELECT COUNT(*) AS n FROM validations WHERE status='en_attente'")["n"]
+
+    def val_target_busy(self, target):
+        return self._one("SELECT id FROM validations WHERE status IN ('brouillon','en_attente') AND target_id=?", (target,)) is not None
+
+    def val_set_target(self, vid, target):
+        with self._tx() as c:
+            c.execute(self.Q("UPDATE validations SET target_id=? WHERE id=?"), (target, vid))
+
+    def val_draft_delete(self, vid, user):
+        with self._tx() as c:
+            return c.execute(self.Q("DELETE FROM validations WHERE id=? AND requested_by=? AND status='brouillon'"), (vid, user)).rowcount == 1
+
+    def val_submit(self, vid, user, now, users, title, body):
+        with self._tx() as c:
+            n = c.execute(self.Q("UPDATE validations SET status='en_attente', submitted_at=? WHERE id=? AND requested_by=? AND status='brouillon'"),
+                          (now, vid, user)).rowcount
+            if n != 1:
+                return False
+            self._notify(c, users, "validation_demande", title, body, "validation", vid, now)
+            return True
+
+    def val_decide(self, vid, status, by, now, reason, via, ops, target, notes):
+        """Décision + exécution de l'opération + notifications : tout ou rien. Une demande ne se traite qu'une fois."""
+        with self._tx() as c:
+            q = self.Q
+            n = c.execute(q("""UPDATE validations SET status=?, decided_by=?, decided_at=?, reason=?, via_delegation=?
+                               WHERE id=? AND status='en_attente'"""), (status, by, now, reason, via, vid)).rowcount
+            if n != 1:
+                return "done"
+            for op in ops:
+                if op[0] == "create":
+                    c.execute(q("INSERT INTO records (collection,id,data,updated_by) VALUES (?,?,?,?)"), (op[1], op[2], self.jv(op[3]), by))
+                elif op[0] == "update":
+                    if c.execute(q("UPDATE records SET data=?, updated_by=?, updated_at=CURRENT_TIMESTAMP WHERE collection=? AND id=?"),
+                                 (self.jv(op[3]), by, op[1], op[2])).rowcount != 1:
+                        raise LookupError(op[2])
+                elif op[0] == "delete":
+                    if c.execute(q("DELETE FROM records WHERE collection=? AND id=?"), (op[1], op[2])).rowcount != 1:
+                        raise LookupError(op[2])
+            if target:
+                c.execute(q("UPDATE validations SET target_id=? WHERE id=?"), (target, vid))
+            for users, kind, title, body in notes:
+                self._notify(c, users, kind, title, body, "validation", vid, now)
+            return "ok"
+
+    # --- coffre des accès (mots de passe chiffrés)
+    def vault_list(self):
+        return self._rows("SELECT id,platform,label,login,url,recovery,created_by,created_at,updated_by,updated_at,"
+                          "(notes_enc IS NOT NULL AND notes_enc <> '') AS has_notes FROM vault ORDER BY platform, label")
+
+    def vault_get(self, vid):
+        return self._one("SELECT * FROM vault WHERE id=?", (vid,))
+
+    def vault_add(self, v):
+        with self._tx() as c:
+            c.execute(self.Q("""INSERT INTO vault (id,platform,label,login,url,recovery,secret_enc,notes_enc,created_by,created_at,updated_by,updated_at)
+                                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"""),
+                      (v["id"], v["platform"], v["label"], v["login"], v["url"], v["recovery"], v["secret_enc"], v["notes_enc"],
+                       v["by"], v["now"], v["by"], v["now"]))
+
+    def vault_update(self, v):
+        with self._tx() as c:
+            return c.execute(self.Q("""UPDATE vault SET platform=?, label=?, login=?, url=?, recovery=?, secret_enc=?, notes_enc=?,
+                                       updated_by=?, updated_at=? WHERE id=?"""),
+                             (v["platform"], v["label"], v["login"], v["url"], v["recovery"], v["secret_enc"], v["notes_enc"],
+                              v["by"], v["now"], v["id"])).rowcount == 1
+
+    def vault_delete(self, vid):
+        with self._tx() as c:
+            return c.execute(self.Q("DELETE FROM vault WHERE id=?"), (vid,)).rowcount == 1
+
+    # --- délégations temporaires
+    def deleg_create(self, d):
+        with self._tx() as c:
+            c.execute(self.Q("INSERT INTO delegations (id,delegate,starts_at,ends_at,reason,created_by,created_at) VALUES (?,?,?,?,?,?,?)"),
+                      (d["id"], d["delegate"], d["starts_at"], d["ends_at"], d["reason"], d["by"], d["starts_at"]))
+            self._notify(c, [d["delegate"]], "delegation", "Délégation de validation",
+                         f"Vous pouvez valider les demandes de la trésorerie jusqu'au {d['until_txt']}. Motif : {d['reason']}", "delegation", d["id"], d["starts_at"])
+
+    def deleg_list(self):
+        return self._rows("SELECT * FROM delegations ORDER BY created_at DESC LIMIT 50")
+
+    def deleg_active(self, now, user=None):
+        sql, p = "SELECT * FROM delegations WHERE revoked_at IS NULL AND starts_at<=? AND ends_at>=?", [now, now]
+        if user:
+            sql += " AND delegate=?"; p.append(user)
+        return self._rows(sql, tuple(p))
+
+    def deleg_revoke(self, did, by, now):
+        with self._tx() as c:
+            return c.execute(self.Q("UPDATE delegations SET revoked_at=?, revoked_by=? WHERE id=? AND revoked_at IS NULL"), (now, by, did)).rowcount == 1
+
+
+class SqliteStore(GovMixin):
     """Mode local : un simple fichier, aucune installation."""
+
+    BIG, NUM = "INTEGER", "REAL"
 
     def __init__(self, path):
         self.path = path
+
+    @staticmethod
+    def Q(sql):
+        return sql
+
+    @staticmethod
+    def jv(data):
+        return json.dumps(data, ensure_ascii=False)
+
+    @contextmanager
+    def _tx(self):
+        c = self._c()
+        try:
+            yield c
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
+        finally:
+            c.close()
 
     def _c(self):
         c = sqlite3.connect(self.path, timeout=15)
@@ -298,8 +528,22 @@ class SqliteStore:
             c.execute("SELECT 1")
 
 
-class PgStore:
+class PgStore(GovMixin):
     """Production : PostgreSQL externe, partagé par toutes les instances."""
+
+    BIG, NUM = "BIGINT", "DOUBLE PRECISION"
+
+    @staticmethod
+    def Q(sql):
+        return sql.replace("?", "%s")
+
+    def jv(self, data):
+        return self.Jsonb(data)
+
+    @contextmanager
+    def _tx(self):
+        with self.pool.connection() as c, c.transaction():
+            yield c
 
     def __init__(self, url):
         from psycopg.rows import dict_row
@@ -534,6 +778,7 @@ store = SqliteStore(os.environ.get("LOCAL_DB", os.path.join(BASE, "adepharm-loca
 ADMIN_NAME = os.environ.get("ADMIN_USERNAME", "admin").strip().lower()
 ADMIN_PW = os.environ.get("ADMIN_PASSWORD") or ("admin1234" if LOCAL else None)
 store.init(ADMIN_NAME, generate_password_hash(ADMIN_PW) if ADMIN_PW else None)
+store.gov_init()
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
 app.config.update(
@@ -555,13 +800,13 @@ if not LOCAL and (not ADMIN_PW or len(ADMIN_PW) < 10 or ADMIN_PW in ("mot-de-pas
 
 
 class ApiError(Exception):
-    def __init__(self, msg, code=400):
-        self.msg, self.code = msg, code
+    def __init__(self, msg, code=400, extra=None):
+        self.msg, self.code, self.extra = msg, code, extra or {}
 
 
 @app.errorhandler(ApiError)
 def _api_error(e):
-    return jsonify(error=e.msg), e.code
+    return jsonify(error=e.msg, **e.extra), e.code
 
 
 @app.errorhandler(413)
@@ -670,7 +915,7 @@ def login():
     store.session_create(sid, u["username"], now)
     session["sid"] = sid
     audit("Connexion", by=u["username"], detail=f"IP {ip}")
-    return jsonify(username=u["username"], role=u["role"], display_name=u.get("display_name") or "")
+    return jsonify(user_payload(u))
 
 
 @app.post("/api/logout")
@@ -683,10 +928,23 @@ def logout():
     return jsonify(ok=True)
 
 
+def can_write_finances(role):
+    """Seul le trésorier écrit dans la trésorerie. Tant qu'aucun trésorier n'existe, le président garde la saisie (transition)."""
+    return role == "tresorier" or (role == "president" and not store.users_by_role("tresorier"))
+
+
+def user_payload(row):
+    now, role = int(time.time()), row["role"]
+    dele = store.deleg_active(now, row["username"]) if role not in ("president", "tresorier") else []
+    return {"username": row["username"], "role": role, "display_name": row.get("display_name") or "",
+            "decider": role == "president" or bool(dele), "delegation_until": max((d["ends_at"] for d in dele), default=None),
+            "finance_write": can_write_finances(role)}
+
+
 @app.get("/api/me")
 @need("lecteur")
 def me():
-    return jsonify(g.user)
+    return jsonify(user_payload(g.user))
 
 
 @app.post("/api/password")
@@ -748,6 +1006,51 @@ def check_col(col):
         raise ApiError("Droits insuffisants", 403)
 
 
+GOV_DEFAULTS = {"seuil": 100000, "rule_depense": True, "rule_modif": True, "rule_annul": True, "rule_exception": True,
+                "proof_required": True, "alert_pct": 50, "delegation_max_days": 30}
+KINDS = {"depense": "Dépense au-delà du seuil", "modification": "Modification d'une opération validée",
+         "annulation": "Annulation d'une opération", "exceptionnelle": "Opération exceptionnelle"}
+
+
+def gov():
+    s = dict(GOV_DEFAULTS)
+    s.update({k: v for k, v in (store.get("config", "gouvernance") or {}).items() if k in GOV_DEFAULTS})
+    return s
+
+
+def fcfa(n):
+    return f"{int(n):,}".replace(",", " ") + " FCFA"
+
+
+def finance_guard(action, data, old=None, rid=""):
+    """Contrôle côté serveur : qui peut écrire dans la trésorerie, et quand la validation du président est obligatoire."""
+    role = g.user["role"]
+    if not can_write_finances(role):
+        raise ApiError("La trésorerie est tenue par le trésorier. Le président la supervise : il consulte et valide, sans la modifier.", 403)
+    if role != "tresorier":
+        return
+    st, locked = gov(), bool(old and old.get("_val"))
+    over = bool(data and data.get("type") == "Dépense" and st["rule_depense"] and data["montant"] > st["seuil"])
+    if action == "create" and over:
+        raise ApiError(f"Cette dépense dépasse le seuil de {fcfa(st['seuil'])} : elle doit être soumise à la validation du président.",
+                       409, {"needs_validation": "depense"})
+    if action == "update" and (over or (locked and st["rule_modif"])):
+        raise ApiError("Cette opération exige la validation du président (opération déjà validée ou montant au-delà du seuil).",
+                       409, {"needs_validation": "modification", "target": rid})
+    if action == "delete" and locked and st["rule_annul"]:
+        raise ApiError("Cette opération a été validée par le président : son annulation passe par une demande de validation.",
+                       409, {"needs_validation": "annulation", "target": rid})
+
+
+def treasury_alert(data, rid):
+    """Information du président : dépense du trésorier proche du seuil de validation (repère aussi les dépenses fractionnées)."""
+    st = gov()
+    if g.user["role"] == "tresorier" and data.get("type") == "Dépense" and st["seuil"] > 0 \
+            and data["montant"] >= st["seuil"] * st["alert_pct"] / 100:
+        store.notify(store.users_by_role("president"), "financiere", "Dépense proche du seuil",
+                     f"{fcfa(data['montant'])} · {data.get('libelle') or data.get('categorie') or 'dépense'}", "finances", rid)
+
+
 @app.get("/api/data")
 @need("lecteur")
 def all_data():
@@ -758,6 +1061,10 @@ def all_data():
     out["_files"] = {f"{m}:{r}": n for (m, r), n in store.file_counts().items() if allowed(m, g.user["role"])}
     out["_mandat"] = current_mandat()
     out["_logo"] = logo_version()
+    if g.user["role"] in ("president", "tresorier"):
+        m = store.mandate_active()
+        out["_mandate"] = {k: m[k] for k in ("reference", "start_date", "end_date", "president", "treasurer")} if m else None
+        out["_gov"] = gov()
     if g.user["role"] == "president":
         snap = store.get("config", "snapshot")
         out["_snapshot"] = {"at": snap["at"], "by": snap["by"]} if snap else None
@@ -785,8 +1092,12 @@ def create(col):
         raise ApiError("Partenaire manquant")
     if col == "projets" and g.user["role"] != "president":
         data["publie"] = "Non"  # seul l'administrateur publie
+    if col == "finances":
+        finance_guard("create", data)
     store.add(col, rid, data, g.user["username"])
     audit("Création", col, label(col, data))
+    if col == "finances":
+        treasury_alert(data, rid)
     return jsonify({"id": rid, **data}), 201
 
 
@@ -797,6 +1108,11 @@ def update(col, rid):
     data = clean(col, body(), strict=True)
     if col == "transactions" and not data["partenaire"]:
         raise ApiError("Partenaire manquant")
+    if col == "finances":
+        old = store.get(col, rid)
+        if not old:
+            raise ApiError("Ligne introuvable (supprimée par un autre utilisateur ?)", 404)
+        finance_guard("update", data, old, rid)
     if col == "projets" and g.user["role"] != "president":
         old = store.get(col, rid) or {}
         data["publie"] = old.get("publie", "Non")
@@ -807,13 +1123,22 @@ def update(col, rid):
     if not store.update(col, rid, data, g.user["username"]):
         raise ApiError("Ligne introuvable (supprimée par un autre utilisateur ?)", 404)
     audit("Modification", col, label(col, data))
+    if col == "finances":
+        treasury_alert(data, rid)
     return jsonify({"id": rid, **data})
 
 
 @app.delete("/api/c/<col>/<rid>")
-@need("president")
+@need("contributeur")
 def delete(col, rid):
     check_col(col)
+    if col == "finances":
+        old = store.get(col, rid)
+        if not old:
+            raise ApiError("Ligne introuvable", 404)
+        finance_guard("delete", None, old, rid)
+    elif g.user["role"] != "president":
+        raise ApiError("Droits insuffisants", 403)
     audit("Suppression", col, label(col, store.get(col, rid) or {}))
     store.delete(col, rid)
     if col == "partenaires":  # supprime aussi les transactions du partenaire
@@ -825,7 +1150,8 @@ def delete(col, rid):
 @need("president")
 def restore():
     d = body()
-    cols = [k for k in FIELDS if k in d]  # seules les collections présentes dans le fichier sont remplacées
+    skip = [] if can_write_finances("president") else ["finances"]  # la trésorerie relève du trésorier
+    cols = [k for k in FIELDS if k in d and k not in skip]  # seules les collections présentes dans le fichier sont remplacées
     if not cols or not all(isinstance(d[k], list) for k in cols):
         raise ApiError("Fichier de sauvegarde non valide")
     rows = []
@@ -842,7 +1168,7 @@ def restore():
     (store.update if store.get("config", "snapshot") else store.add)("config", "snapshot", snap, g.user["username"])
     store.replace_all(rows, g.user["username"], cols)
     audit("Restauration de sauvegarde", "", f"{len(rows)} ligne(s) · {', '.join(cols)}")
-    return jsonify(ok=True, lignes=len(rows), collections=cols)
+    return jsonify(ok=True, lignes=len(rows), collections=cols, ignorees=[k for k in skip if k in d])
 
 
 @app.post("/api/restore/undo")
@@ -851,11 +1177,451 @@ def undo_restore():
     snap = store.get("config", "snapshot")
     if not snap:
         raise ApiError("Aucune restauration à annuler.", 404)
-    rows = [(c, str(i.get("id") or uuid.uuid4().hex[:12])[:64], clean(c, i)) for c in FIELDS for i in snap["data"].get(c, [])]
-    store.replace_all(rows, g.user["username"], list(FIELDS))
+    cols = [c for c in FIELDS if c != "finances" or can_write_finances("president")]
+    rows = [(c, str(i.get("id") or uuid.uuid4().hex[:12])[:64], clean(c, i)) for c in cols for i in snap["data"].get(c, [])]
+    store.replace_all(rows, g.user["username"], cols)
     store.delete("config", "snapshot")
     audit("Restauration annulée", "", f"{len(rows)} ligne(s) rétablie(s)")
     return jsonify(ok=True, lignes=len(rows))
+
+
+# ================================================================== validations, mandat, délégation, notifications
+def parse_date(v, label_="Date"):
+    try:
+        return datetime.strptime(str(v or ""), "%Y-%m-%d").date()
+    except ValueError:
+        raise ApiError(f"{label_} invalide (format AAAA-MM-JJ).")
+
+
+def deciders():
+    """Personnes pouvant traiter les demandes : le président en fonction et ses délégués du moment."""
+    now = int(time.time())
+    return store.users_by_role("president") + [d["delegate"] for d in store.deleg_active(now)]
+
+
+def decider_via():
+    """'' si c'est le président ; identifiant de la délégation si c'est un délégué ; sinon refus."""
+    if g.user["role"] == "president":
+        return ""
+    d = store.deleg_active(int(time.time()), g.user["username"])
+    if d and g.user["role"] != "tresorier":
+        return d[0]["id"]
+    raise ApiError("Seul le président en fonction (ou son délégué désigné) peut traiter les demandes.", 403)
+
+
+def val_access(v):
+    if g.user["role"] == "tresorier":
+        return v["requested_by"] == g.user["username"]
+    return v["status"] != "brouillon" and g.user["username"] in deciders()
+
+
+def val_out(v):
+    return {k: v[k] for k in ("id", "kind", "status", "title", "amount", "category", "payload", "requested_by", "created_at",
+                              "submitted_at", "decided_by", "decided_at", "reason", "via_delegation", "target_id")}
+
+
+def build_request(kind, d):
+    """Valide une demande et retourne (titre, montant, catégorie, contenu)."""
+    st = gov()
+    if kind not in KINDS:
+        raise ApiError("Type de demande inconnu.")
+    if not {"depense": st["rule_depense"], "modification": st["rule_modif"], "annulation": st["rule_annul"],
+            "exceptionnelle": st["rule_exception"]}[kind]:
+        raise ApiError("Ce type d'opération n'est pas soumis à validation : vous pouvez l'enregistrer directement.")
+    motif = str(d.get("motif", "")).strip()[:500]
+    if kind != "depense" and len(motif) < 5:
+        raise ApiError("Le motif est obligatoire (5 caractères minimum).")
+    if kind in ("depense", "exceptionnelle"):
+        data = clean("finances", d.get("data"), strict=True)
+        if data["montant"] <= 0:
+            raise ApiError("Le montant doit être supérieur à zéro.")
+        if kind == "depense" and data["type"] != "Dépense":
+            raise ApiError("Une dépense est attendue.")
+        if kind == "depense" and data["montant"] <= st["seuil"]:
+            raise ApiError(f"Cette dépense ne dépasse pas le seuil ({fcfa(st['seuil'])}) : enregistrez-la directement.")
+        return (f"{KINDS[kind]} — {data['libelle'] or data['categorie'] or 'opération'}", data["montant"], data["categorie"],
+                {"op": "create", "data": data, "motif": motif}, "")
+    target = str(d.get("target", ""))
+    old = store.get("finances", target)
+    if not old:
+        raise ApiError("Opération introuvable.", 404)
+    if store.val_target_busy(target):
+        raise ApiError("Une demande est déjà en cours pour cette opération.", 409)
+    if kind == "modification":
+        data = clean("finances", d.get("data"), strict=True)
+        if data["montant"] <= 0:
+            raise ApiError("Le montant doit être supérieur à zéro.")
+        if all(data[k] == old.get(k) for k in data):
+            raise ApiError("Aucune modification détectée.")
+        return (f"{KINDS[kind]} — {old.get('libelle') or old.get('categorie') or 'opération'}", data["montant"], data["categorie"],
+                {"op": "update", "target": target, "before": old, "data": data, "motif": motif}, target)
+    return (f"{KINDS[kind]} — {old.get('libelle') or old.get('categorie') or 'opération'}", old.get("montant", 0), old.get("categorie", ""),
+            {"op": "delete", "target": target, "before": old, "motif": motif}, target)
+
+
+def build_ops(v):
+    """Opération à exécuter si la demande est approuvée (rejouée côté serveur, jamais crue sur parole)."""
+    p = v["payload"]
+    if p["op"] == "create":
+        rid = uuid.uuid4().hex[:12]
+        return [("create", "finances", rid, {**clean("finances", p["data"], strict=True), "_val": v["id"]})], rid
+    if store.get("finances", p["target"]) is None:
+        raise ApiError("L'opération concernée n'existe plus : la demande ne peut pas être approuvée.", 409)
+    if p["op"] == "update":
+        return [("update", "finances", p["target"], {**clean("finances", p["data"], strict=True), "_val": v["id"]})], p["target"]
+    return [("delete", "finances", p["target"])], p["target"]
+
+
+@app.get("/api/validations")
+@need("lecteur")
+def list_validations():
+    if g.user["role"] == "tresorier":
+        rows = store.val_list(user=g.user["username"])
+    elif g.user["username"] in deciders():
+        rows = store.val_list(statuses=["en_attente", "approuvee", "refusee"])
+    else:
+        raise ApiError("Droits insuffisants", 403)
+    return jsonify([val_out(v) for v in rows])
+
+
+@app.post("/api/validations")
+@need("contributeur")
+def create_validation():
+    if g.user["role"] != "tresorier":
+        raise ApiError("Seul le trésorier prépare une demande de validation.", 403)
+    d = body()
+    kind = d.get("kind")
+    title, amount, cat, payload, target = build_request(kind, d)
+    m = store.mandate_active()
+    vid = uuid.uuid4().hex[:12]
+    store.val_create({"id": vid, "kind": kind, "title": title[:200], "amount": amount, "category": cat, "payload": payload,
+                      "by": g.user["username"], "now": int(time.time()), "mandate_id": m["id"] if m else None})
+    if target:
+        store.val_set_target(vid, target)
+    return jsonify(id=vid, status="brouillon"), 201
+
+
+@app.delete("/api/validations/<vid>")
+@need("contributeur")
+def delete_validation(vid):
+    if not store.val_draft_delete(vid, g.user["username"]):
+        raise ApiError("Seul un brouillon de votre demande peut être supprimé.", 409)
+    return jsonify(ok=True)
+
+
+@app.post("/api/validations/<vid>/submit")
+@need("contributeur")
+def submit_validation(vid):
+    v = store.val_get(vid)
+    if g.user["role"] != "tresorier" or not v or v["requested_by"] != g.user["username"]:
+        raise ApiError("Demande introuvable", 404)
+    if v["status"] != "brouillon":
+        raise ApiError("Cette demande a déjà été soumise.", 409)
+    if gov()["proof_required"] and not store.files("validations", vid):
+        raise ApiError("Joignez au moins un justificatif avant de soumettre la demande.")
+    to = deciders()
+    if not to:
+        raise ApiError("Aucun président en fonction : la demande ne peut pas être soumise.", 409)
+    if not store.val_submit(vid, g.user["username"], int(time.time()), to, "Nouvelle demande de validation",
+                            f"{v['title']} · {fcfa(v['amount'])}"):
+        raise ApiError("Cette demande a déjà été soumise.", 409)
+    audit("Demande de validation soumise", "trésorerie", f"{v['title']} · {fcfa(v['amount'])}")
+    return jsonify(ok=True, status="en_attente")
+
+
+@app.post("/api/validations/<vid>/decision")
+@need("lecteur")
+def decide_validation(vid):
+    via = decider_via()
+    d = body()
+    decision, reason = d.get("decision"), str(d.get("reason", "")).strip()[:500]
+    v = store.val_get(vid)
+    if not v or v["status"] == "brouillon":
+        raise ApiError("Demande introuvable", 404)
+    if v["requested_by"] == g.user["username"]:
+        raise ApiError("Vous ne pouvez pas traiter votre propre demande.", 403)
+    if v["status"] != "en_attente":
+        raise ApiError("Cette demande a déjà été traitée.", 409)
+    if decision not in ("approuver", "refuser"):
+        raise ApiError("Décision invalide.")
+    if decision == "refuser" and len(reason) < 5:
+        raise ApiError("Un motif de refus est obligatoire (5 caractères minimum).")
+    me_ = g.user["username"]
+    if decision == "approuver":
+        ops, target = build_ops(v)
+        status, kind, title = "approuvee", "validation_approuvee", "Demande approuvée"
+        body_ = f"{v['title']} · {fcfa(v['amount'])} — approuvée par {me_}" + (f" · {reason}" if reason else "")
+    else:
+        ops, target, status, kind, title = [], None, "refusee", "validation_refusee", "Demande refusée"
+        body_ = f"{v['title']} · {fcfa(v['amount'])} — refusée par {me_}. Motif : {reason}"
+    notes = [([v["requested_by"]], kind, title, body_)]
+    if via:  # décision prise par un délégué : le président en est informé
+        notes.append((store.users_by_role("president"), "delegation", "Décision prise par délégation", f"{me_} : {title.lower()} — {v['title']}"))
+    try:
+        res = store.val_decide(vid, status, me_, int(time.time()), reason if decision == "refuser" else reason, via, ops, target, notes)
+    except LookupError:
+        raise ApiError("L'opération concernée n'existe plus : la demande ne peut pas être approuvée.", 409)
+    if res != "ok":
+        raise ApiError("Cette demande a déjà été traitée.", 409)
+    audit("Demande approuvée" if decision == "approuver" else "Demande refusée", "trésorerie", f"{v['title']} · {fcfa(v['amount'])}" + (f" · {reason}" if reason else "") + (" · par délégation" if via else ""))
+    return jsonify(ok=True, status=status)
+
+
+@app.get("/api/notifications")
+@need("lecteur")
+def notifications():
+    u = g.user["username"]
+    pending = store.val_pending() if u in deciders() else 0
+    own = store.val_list(user=u, statuses=["en_attente"]) if g.user["role"] == "tresorier" else []
+    return jsonify(items=store.notif_list(u), unread=store.notif_unread(u), pending=pending or len(own), flags=user_payload(g.user))
+
+
+@app.post("/api/notifications/read")
+@need("lecteur")
+def read_notifications():
+    store.notif_mark(g.user["username"], str(body().get("id") or "")[:32] or None, int(time.time()))
+    return jsonify(ok=True)
+
+
+@app.get("/api/gov")
+@need("lecteur")
+def gov_info():
+    if g.user["role"] not in ("president", "tresorier"):
+        raise ApiError("Droits insuffisants", 403)
+    out = {"settings": gov(), "mandate": store.mandate_active(), "mandates": store.mandates()}
+    if g.user["role"] == "president":
+        out["delegations"] = store.deleg_list()
+        out["users"] = [{"username": u["username"], "role": u["role"], "display_name": u["display_name"]} for u in store.users()]
+    return jsonify(out)
+
+
+@app.put("/api/gov/settings")
+@need("president")
+def set_gov_settings():
+    d, st = body(), gov()
+    try:
+        new = {"seuil": int(d.get("seuil", st["seuil"])), "alert_pct": int(d.get("alert_pct", st["alert_pct"])),
+               "delegation_max_days": int(d.get("delegation_max_days", st["delegation_max_days"]))}
+    except (TypeError, ValueError):
+        raise ApiError("Valeur numérique invalide.")
+    if not (0 <= new["seuil"] <= 10**12 and 0 <= new["alert_pct"] <= 100 and 1 <= new["delegation_max_days"] <= 90):
+        raise ApiError("Valeur hors limites (seuil ≥ 0, alerte 0–100 %, délégation 1–90 jours).")
+    for k in ("rule_depense", "rule_modif", "rule_annul", "rule_exception", "proof_required"):
+        new[k] = bool(d.get(k, st[k]))
+    (store.update if store.get("config", "gouvernance") else store.add)("config", "gouvernance", new, g.user["username"])
+    audit("Règles de validation modifiées", "gouvernance", ", ".join(f"{k}={v}" for k, v in new.items() if st[k] != v) or "aucun changement")
+    return jsonify(new)
+
+
+@app.post("/api/mandates")
+@need("president")
+def renew_mandate():
+    """Installe le bureau : président et trésorier prennent fonction ensemble ; l'ancien mandat est clos en même temps."""
+    d = body()
+    ref = str(d.get("reference", "")).strip()[:40]
+    start, end = parse_date(d.get("start_date"), "Date de début"), parse_date(d.get("end_date"), "Date de fin")
+    pres, trea = str(d.get("president", "")).strip().lower(), str(d.get("treasurer", "")).strip().lower()
+    if not ref:
+        raise ApiError("La référence du mandat est obligatoire.")
+    if end <= start:
+        raise ApiError("La date de fin doit suivre la date de début.")
+    users = {u["username"]: u for u in store.users()}
+    if pres not in users or trea not in users:
+        raise ApiError("Choisissez deux comptes existants.")
+    if pres == trea:
+        raise ApiError("Le président et le trésorier doivent être deux personnes différentes.")
+    if pres != g.user["username"] and d.get("confirm_demotion") is not True:
+        raise ApiError("Vous ne serez plus président après cette opération : confirmation requise.", 409, {"needs_confirm": True})
+    roles = [(pres, "president"), (trea, "tresorier")]
+    for u in users.values():  # un seul président et un seul trésorier en fonction
+        if u["role"] in ("president", "tresorier") and u["username"] not in (pres, trea):
+            roles.append((u["username"], "lecteur"))
+    old = [u for u in users.values() if u["role"] in ("president", "tresorier") and u["username"] not in (pres, trea)]
+    txt = f"{ref} ({dfr_(start)} → {dfr_(end)})"
+    m = {"id": uuid.uuid4().hex[:12], "reference": ref, "start_date": start.isoformat(), "end_date": end.isoformat(), "president": pres, "treasurer": trea}
+    notes = [([pres], "mandat", "Prise de fonction", f"Vous êtes président pour le mandat {txt}."),
+             ([trea], "mandat", "Prise de fonction", f"Vous êtes trésorier pour le mandat {txt}.")]
+    if old:
+        notes.append(([u["username"] for u in old], "mandat", "Fin de mandat", f"Votre fonction s'est achevée avec l'installation du mandat {txt}."))
+    try:
+        store.mandate_install(m, g.user["username"], int(time.time()), roles, notes)
+    except ValueError:
+        raise ApiError("Des demandes de validation sont encore en attente : traitez-les avant de renouveler le bureau.", 409)
+    (store.update if store.get("config", "mandat") else store.add)("config", "mandat", {"v": ref}, g.user["username"])
+    audit("Bureau installé (mandat)", pres, f"{txt} · président {pres} · trésorier {trea}")
+    return jsonify(ok=True, mandate=m), 201
+
+
+def dfr_(d):
+    return d.strftime("%d/%m/%Y")
+
+
+@app.post("/api/delegations")
+@need("president")
+def create_delegation():
+    d, st = body(), gov()
+    who, reason = str(d.get("delegate", "")).strip().lower(), str(d.get("reason", "")).strip()[:300]
+    try:
+        days = int(d.get("days"))
+    except (TypeError, ValueError):
+        raise ApiError("Durée invalide.")
+    row = next((u for u in store.users() if u["username"] == who), None)
+    if not row or row["role"] in ("president", "tresorier"):
+        raise ApiError("Le délégué doit être un compte existant, ni le président ni le trésorier.")
+    if not (1 <= days <= st["delegation_max_days"]):
+        raise ApiError(f"Durée : de 1 à {st['delegation_max_days']} jours.")
+    if len(reason) < 5:
+        raise ApiError("Le motif de la délégation est obligatoire.")
+    if store.deleg_active(int(time.time()), who):
+        raise ApiError("Ce compte a déjà une délégation en cours.", 409)
+    now = int(time.time())
+    until = datetime.fromtimestamp(now + days * 86400, timezone.utc).strftime("%d/%m/%Y %H:%M UTC")
+    did = uuid.uuid4().hex[:12]
+    store.deleg_create({"id": did, "delegate": who, "starts_at": now, "ends_at": now + days * 86400, "reason": reason, "by": g.user["username"], "until_txt": until})
+    audit("Délégation de validation accordée", who, f"{days} jour(s) · {reason}")
+    return jsonify(id=did), 201
+
+
+@app.delete("/api/delegations/<did>")
+@need("president")
+def revoke_delegation(did):
+    if not store.deleg_revoke(did, g.user["username"], int(time.time())):
+        raise ApiError("Délégation introuvable ou déjà terminée.", 404)
+    audit("Délégation révoquée", did)
+    return jsonify(ok=True)
+
+
+# ================================================================== coffre des accès (YouTube, TikTok, WhatsApp, Facebook, Gmail…)
+PLATFORMS = ["YouTube", "TikTok", "WhatsApp", "Facebook", "Gmail", "Instagram", "X (Twitter)", "LinkedIn", "Autre"]
+_vault_key = None
+
+
+def vault_aead():
+    """AES-256-GCM. Clé : VAULT_KEY si définie, sinon dérivée de SECRET_KEY (ne jamais la changer, sinon les accès deviennent illisibles)."""
+    global _vault_key
+    try:
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    except ImportError:
+        raise ApiError("Module de chiffrement indisponible sur le serveur.", 503)
+    if _vault_key is None:
+        material = (os.environ.get("VAULT_KEY") or app.config["SECRET_KEY"]).encode()
+        _vault_key = HKDF(algorithm=hashes.SHA256(), length=32, salt=b"adepharm-vault-v1", info=b"vault-aes-256-gcm").derive(material)
+    return AESGCM(_vault_key)
+
+
+def vault_seal(text, vid, field):
+    """Chiffre un texte. L'identifiant et le champ sont liés au chiffrement : un secret copié d'une ligne à l'autre devient illisible."""
+    if not text:
+        return ""
+    nonce = os.urandom(12)
+    return "v1." + base64.urlsafe_b64encode(nonce + vault_aead().encrypt(nonce, text.encode(), f"{vid}:{field}".encode())).decode()
+
+
+def vault_open(token, vid, field):
+    if not token:
+        return ""
+    try:
+        raw = base64.urlsafe_b64decode(token[3:])
+        return vault_aead().decrypt(raw[:12], raw[12:], f"{vid}:{field}".encode()).decode()
+    except ApiError:
+        raise
+    except Exception:
+        raise ApiError("Cet accès est illisible : la clé de chiffrement (VAULT_KEY / SECRET_KEY) a changé ou la donnée est altérée.", 500)
+
+
+def vault_public(r):
+    return {k: r[k] for k in ("id", "platform", "label", "login", "url", "recovery", "created_by", "created_at", "updated_by", "updated_at")} | {"has_notes": bool(r["has_notes"])}
+
+
+def vault_fields(d, creating):
+    platform = str(d.get("platform", "")).strip()
+    label, login = str(d.get("label", "")).strip()[:120], str(d.get("login", "")).strip()[:200]
+    url, recovery = str(d.get("url", "")).strip()[:300], str(d.get("recovery", "")).strip()[:200]
+    secret, notes = str(d.get("secret", ""))[:500], str(d.get("notes", ""))[:2000]
+    if platform not in PLATFORMS:
+        raise ApiError("Plateforme non reconnue.")
+    if not label:
+        raise ApiError("Le nom du compte ou de la chaîne est obligatoire.")
+    if url and not url.lower().startswith(("https://", "http://")):
+        raise ApiError("Le lien doit commencer par https://")
+    if creating and not secret:
+        raise ApiError("Le mot de passe (ou code de connexion) est obligatoire.")
+    return platform, label, login, url, recovery, secret, notes
+
+
+def no_store(resp):
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.get("/api/vault")
+@need("president")
+def vault_list():
+    return no_store(jsonify(platforms=PLATFORMS, items=[vault_public(r) for r in store.vault_list()]))
+
+
+@app.post("/api/vault")
+@need("president")
+def vault_create():
+    platform, label, login, url, recovery, secret, notes = vault_fields(body(), True)
+    vid = uuid.uuid4().hex[:16]
+    store.vault_add({"id": vid, "platform": platform, "label": label, "login": login, "url": url, "recovery": recovery,
+                     "secret_enc": vault_seal(secret, vid, "secret"), "notes_enc": vault_seal(notes, vid, "notes"),
+                     "by": g.user["username"], "now": int(time.time())})
+    audit("Accès enregistré dans le coffre", platform, label)
+    return no_store(jsonify(id=vid)), 201
+
+
+@app.put("/api/vault/<vid>")
+@need("president")
+def vault_edit(vid):
+    old = store.vault_get(vid)
+    if not old:
+        raise ApiError("Accès introuvable", 404)
+    d = body()
+    platform, label, login, url, recovery, secret, notes = vault_fields(d, False)
+    store.vault_update({"id": vid, "platform": platform, "label": label, "login": login, "url": url, "recovery": recovery,
+                        # champ vide = on conserve la valeur chiffrée existante (les secrets ne sont jamais renvoyés au formulaire)
+                        "secret_enc": vault_seal(secret, vid, "secret") if secret else old["secret_enc"],
+                        "notes_enc": vault_seal(notes, vid, "notes") if notes else old["notes_enc"],
+                        "by": g.user["username"], "now": int(time.time())})
+    audit("Accès modifié dans le coffre", platform, label + (" · mot de passe remplacé" if secret else ""))
+    return no_store(jsonify(ok=True))
+
+
+@app.delete("/api/vault/<vid>")
+@need("president")
+def vault_remove(vid):
+    old = store.vault_get(vid)
+    if not old or not store.vault_delete(vid):
+        raise ApiError("Accès introuvable", 404)
+    audit("Accès supprimé du coffre", old["platform"], old["label"])
+    return no_store(jsonify(ok=True))
+
+
+@app.post("/api/vault/<vid>/reveal")
+@need("president")
+def vault_reveal(vid):
+    """Affiche un mot de passe : le président doit retaper SON mot de passe (protège un ordinateur laissé ouvert). Chaque consultation est journalisée."""
+    ip, now, me_ = client_ip(), int(time.time()), g.user["username"]
+    n, first = store.fail_stat(now - LOGIN_WINDOW, ip, me_)
+    if n >= LOGIN_MAX_USER_IP:
+        wait = max(1, -(-(first + LOGIN_WINDOW - now) // 60))
+        raise ApiError(f"Trop de tentatives. Réessayez dans {wait} minute{'s' if wait > 1 else ''}.", 429)
+    row = store.user(me_)
+    if not row or not check_password_hash(row["password_hash"], str(body().get("password", ""))):
+        store.fail_add(ip, me_, now)
+        audit("Consultation d'un accès refusée (mot de passe incorrect)", "coffre", f"IP {ip}")
+        raise ApiError("Mot de passe incorrect.", 403)  # 403 : ce n'est pas une session expirée
+    store.fail_clear(ip, me_)
+    v = store.vault_get(vid)
+    if not v:
+        raise ApiError("Accès introuvable", 404)
+    out = {"secret": vault_open(v["secret_enc"], vid, "secret"), "notes": vault_open(v["notes_enc"], vid, "notes")}
+    audit("Mot de passe d'un accès consulté", v["platform"], v["label"])
+    return no_store(jsonify(out))
 
 
 # ================================================================== utilisateurs (administrateur)
@@ -957,7 +1723,7 @@ def upload():
     ref = request.form.get("ref_id", "")[:64]
     if m not in MODULES:
         raise ApiError("Module inconnu", 404)
-    if not allowed(m, g.user["role"]):
+    if not allowed(m, g.user["role"]) or (m == "finances" and not can_write_finances(g.user["role"])):
         raise ApiError("Droits insuffisants", 403)
     if not f or not f.filename:
         raise ApiError("Aucun fichier")
@@ -973,7 +1739,13 @@ def upload():
         raise ApiError("Le contenu du fichier ne correspond pas à son extension.")
     if store.files_total() + len(data) > FILES_QUOTA:
         raise ApiError("Espace de stockage des documents plein : contactez l'administrateur.", 507)
-    if ref and m != "general" and store.get(m, ref) is None:
+    if m == "validations":  # justificatif : seul le trésorier, sur son brouillon
+        v = store.val_get(ref)
+        if g.user["role"] != "tresorier" or not v or v["requested_by"] != g.user["username"]:
+            raise ApiError("Droits insuffisants", 403)
+        if v["status"] != "brouillon":
+            raise ApiError("Une demande soumise ne peut plus être modifiée.", 409)
+    elif ref and m != "general" and store.get(m, ref) is None:
         raise ApiError("Élément introuvable", 404)
     meta = {"id": uuid.uuid4().hex[:16], "module": m, "ref_id": ref, "name": name, "size": len(data),
             "mime": mimetypes.guess_type(name)[0] or "application/octet-stream",
@@ -987,8 +1759,13 @@ def upload():
 @need("lecteur")
 def list_files():
     out = []
-    for r in store.files(request.args.get("module"), request.args.get("ref")):
-        if allowed(r["module"], g.user["role"]):
+    mod, ref = request.args.get("module"), request.args.get("ref")
+    if mod == "validations":
+        v = store.val_get(ref or "")
+        if not v or not val_access(v):
+            raise ApiError("Demande introuvable", 404)
+    for r in store.files(mod, ref):
+        if (r["module"] == "validations" and mod == "validations") or allowed(r["module"], g.user["role"]):
             r["uploaded_at"] = str(r["uploaded_at"])[:16]
             out.append(r)
     return jsonify(out)
@@ -998,7 +1775,12 @@ def list_files():
 @need("lecteur")
 def download(fid):
     f = store.file_get(fid)
-    if not f or f["removed"] or not allowed(f["module"], g.user["role"]):
+    if f and f["module"] == "validations":
+        v = store.val_get(f["ref_id"])
+        ok = bool(v and val_access(v))
+    else:
+        ok = bool(f and allowed(f["module"], g.user["role"]))
+    if not f or f["removed"] or not ok:
         raise ApiError("Document introuvable", 404)
     ext = f["name"].rsplit(".", 1)[-1].lower()
     inline = request.args.get("inline") == "1" and ext in ("pdf", "png", "jpg", "jpeg", "webp")
@@ -1010,9 +1792,15 @@ def download(fid):
 
 
 @app.delete("/api/files/<fid>")
-@need("president")
+@need("lecteur")
 def remove_file(fid):
     f = store.file_get(fid)
+    if f and f["module"] == "validations":  # les justificatifs d'une demande soumise sont intouchables
+        v = store.val_get(f["ref_id"])
+        if g.user["role"] != "tresorier" or not v or v["requested_by"] != g.user["username"] or v["status"] != "brouillon":
+            raise ApiError("Droits insuffisants", 403)
+    elif g.user["role"] != "president":
+        raise ApiError("Droits insuffisants", 403)
     store.file_remove(fid, g.user["username"])  # suppression « douce » : le fichier reste en base
     audit("Document supprimé", f["module"] if f else "", f["name"] if f else fid)
     return jsonify(ok=True)
@@ -1033,6 +1821,8 @@ def create_user():
         raise ApiError("Identifiant : 3 à 32 caractères (lettres minuscules, chiffres, . _ -).")
     if role not in RANK:
         raise ApiError("Rôle invalide")
+    if role == "tresorier" and store.users_by_role("tresorier"):
+        raise ApiError("Un trésorier est déjà en fonction. Changez de bureau via « Mandat et gouvernance ».", 409)
     check_pw(d.get("password"), name)
     display = str(d.get("display_name", "")).strip()[:60]
     if not store.add_user(name, generate_password_hash(d["password"]), role, display):
@@ -1066,6 +1856,9 @@ def edit_user(name):
 def delete_user(name):
     if name == g.user["username"]:
         raise ApiError("Vous ne pouvez pas supprimer votre propre compte.")
+    m = store.mandate_active()
+    if m and name in (m["president"], m["treasurer"]):
+        raise ApiError("Ce compte occupe une fonction du mandat en cours : procédez d'abord au renouvellement du bureau.", 409)
     store.del_user(name)
     store.sessions_revoke(name)
     audit("Compte supprimé", name)

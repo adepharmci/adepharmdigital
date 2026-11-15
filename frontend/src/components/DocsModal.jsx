@@ -68,7 +68,7 @@ export default function DocsModal({ module, refId, title, me, onClose }) {
         {list && !list.length && <p className="py-6 text-center text-sm text-slate-400">Aucun document pour le moment.</p>}
         {list && list.map((f) => <FileRow key={f.id} f={f} canDelete={me.role === 'president'} onRemove={remove} />)}
       </div>
-      {me.role !== 'lecteur' && (
+      {me.role !== 'lecteur' && (module !== 'finances' || me.finance_write) && (
         <form onSubmit={send} className="mt-6 grid gap-3 rounded-2xl bg-slate-50 p-4 sm:grid-cols-2 dark:bg-night-900">
           <input type="file" accept={ACCEPT} className="input sm:col-span-2" onChange={(e) => setFile(e.target.files[0] || null)} />
           <input className="input" placeholder="Note (facultatif)" value={note} onChange={(e) => setNote(e.target.value)} />

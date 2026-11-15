@@ -7,7 +7,7 @@ import { FileRow } from '../components/DocsModal';
 import { PAGES } from '../components/icons';
 import { Chips, Empty, PageHero, useToast } from '../components/ui';
 
-const lab = (m) => (m === 'general' ? 'Général' : (DEF[m] || [m === 'ressources' ? 'Ressources' : m])[0]);
+const lab = (m) => (m === 'general' ? 'Général' : m === 'validations' ? 'Justificatifs' : (DEF[m] || [m === 'ressources' ? 'Ressources' : m])[0]);
 
 export default function Archives({ me }) {
   const { D, mandat, setMandat, reload } = useData();

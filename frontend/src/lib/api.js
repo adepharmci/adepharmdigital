@@ -18,7 +18,7 @@ export async function api(method, url, body) {
     throw new Error('Session expirée');
   }
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || 'Erreur ' + r.status);
+  if (!r.ok) { const e = new Error(j.error || 'Erreur ' + r.status); e.data = j; throw e; }
   return j;
 }
 
