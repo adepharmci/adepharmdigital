@@ -1,63 +1,85 @@
-"""ADEPHARM — serveur de gestion (Flask). Base de données : voir db.py."""
-import hmac
-import io
+"""ADEPHARM — serveur de gestion (Flask).
+
+- Mode LOCAL (test sur un ordinateur) : si DATABASE_URL est absent, les données
+  sont gardées dans un fichier SQLite (adepharm-local.db).
+- Mode PRODUCTION : DATABASE_URL = base PostgreSQL externe partagée par toutes
+  les instances (Neon, Supabase, ...). Le serveur ne garde alors aucune donnée.
+"""
+import base64
+import hashlib
 import json
+import logging
 import mimetypes
 import os
 import re
 import secrets
-import tempfile
+import sqlite3
+import time
 import uuid
-import zipfile
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from functools import wraps
 from urllib.parse import quote
 
-from flask import Flask, Response, g, jsonify, request, send_file, send_from_directory, session
+from flask import Flask, Response, g, jsonify, request, send_from_directory, session
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
-import db
-
-PRODUCTION = (os.environ.get("APP_ENV", "").lower() == "production"
-              or os.environ.get("RENDER", "").lower() == "true")
-if PRODUCTION and not db.PG:
-    raise RuntimeError("DATABASE_URL est obligatoire en production : SQLite ne peut pas être utilisé sur Render.")
-LOCAL = not db.PG  # SQLite uniquement pour le développement et les tests locaux.
 BASE = os.path.dirname(os.path.abspath(__file__))
+DATABASE_URL = os.environ.get("DATABASE_URL")
+if not DATABASE_URL and not (os.environ.get("ADEPHARM_LOCAL") == "1" or os.environ.get("LOCAL_DB")):
+    # Sécurité : sans base PostgreSQL, on refuse de démarrer plutôt que de s'ouvrir en mode test (admin / admin1234).
+    raise RuntimeError("DATABASE_URL est manquant. Pour tester sur votre ordinateur uniquement : ADEPHARM_LOCAL=1")
+LOCAL = not DATABASE_URL
 
-# ------------------------------------------------------------------ règles métier
-FIELDS = {  # champs acceptés par collection : t = texte, n = nombre
+# Champs autorisés par collection (même structure que l'interface)
+FIELDS = {
     "membres": {"nom": "t", "prenoms": "t", "promotion": "t", "telephone": "t",
                 "fonction": "t", "statut": "t", "attendu": "n", "paye": "n"},
-    "finances": {"date": "t", "type": "t", "categorie": "t", "montant": "n", "libelle": "t", "mode": "t"},
+    "finances": {"date": "t", "type": "t", "categorie": "t", "montant": "n",
+                 "libelle": "t", "mode": "t"},
     "activites": {"nom": "t", "date": "t", "lieu": "t", "statut": "t", "presents": "n"},
     "partenaires": {"nom": "t", "type": "t", "contact": "t", "telephone": "t",
                     "email": "t", "statut": "t", "apport": "n"},
-    "courriers": {"objet": "t", "type": "t", "date": "t", "reference": "t", "correspondant": "t", "statut": "t"},
+    "courriers": {"objet": "t", "type": "t", "date": "t", "reference": "t",
+                  "correspondant": "t", "statut": "t"},
     "reunions": {"titre": "t", "type": "t", "date": "t", "lieu": "t", "ordre": "t", "statut": "t"},
     "ressources": {"titre": "t", "type": "t", "matiere": "t", "niveau": "t", "annee": "t",
                    "auteur": "t", "description": "t"},
-    "transactions": {"partenaire": "t", "date": "t", "type": "t", "montant": "n", "mode": "t", "libelle": "t"},
-    "projets": {"nom": "t", "responsable": "t", "echeance": "t", "statut": "t", "budget": "n",
+    "transactions": {"partenaire": "t", "date": "t", "type": "t", "montant": "n",
+                     "mode": "t", "libelle": "t"},
+    "projets": {"nom": "t", "responsable": "t", "echeance": "t", "statut": "t", "budget": "n", "avancement": "n",
                 "lieu": "t", "description": "t", "image": "t", "publie": "t"},
 }
-CHOICES = {("finances", "type"): {"Recette", "Dépense"}, ("transactions", "type"): {"Apport reçu", "Paiement versé"}}
-DATE_FIELDS = {"date", "echeance"}
-LONG_FIELDS = {"description", "ordre"}
-MASK = {"telephone", "email"}  # jamais écrits en clair dans le journal d'audit
-EMAIL = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,255}\.[^@\s]{2,}$")
-CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
-USER_RE = re.compile(r"^[a-z0-9._-]{3,32}$")
-
+ADMIN_ONLY = {"finances"}  # visible par l'administrateur uniquement
 RANK = {"lecteur": 0, "contributeur": 1, "secretaire": 2, "president": 3}
-ADMIN_ONLY = {"finances"}            # administrateur uniquement
-SG_ONLY = {"courriers", "reunions"}  # secrétaire général + administrateur
-MODULES = (set(FIELDS) - {"transactions"}) | {"general"}  # modules qui acceptent des documents
+SG_ONLY = {"courriers", "reunions"}  # secrétariat général : secrétaire + administrateur
 FILE_EXT = {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "txt", "odt", "ods", "odp",
             "png", "jpg", "jpeg", "webp", "zip"}
 MAX_UP = 8 * 1024 * 1024
-LOGIN_WINDOW = timedelta(minutes=15)
+FILES_QUOTA = int(os.environ.get("FILES_QUOTA_MB", "400")) * 1024 * 1024  # espace total des documents
+LOGIN_WINDOW, LOGIN_MAX_USER_IP, LOGIN_MAX_IP = 15 * 60, 5, 30  # anti force brute
+SESSION_ABS, SESSION_IDLE = 12 * 3600, 2 * 3600
+DATE_FIELDS = {"finances": "date", "activites": "date", "courriers": "date", "reunions": "date",
+               "transactions": "date", "projets": "echeance"}
+# Valeurs autorisées (identiques à la liste de l'interface). Le 2e élément : la valeur vide est-elle acceptée ?
+ENUMS = {
+    ("membres", "statut"): (["Actif", "Inactif", "Suspendu", "Ancien membre"], True),
+    ("finances", "type"): (["Recette", "Dépense"], False),
+    ("activites", "statut"): (["Prévue", "Confirmée", "Réalisée", "Reportée", "Annulée"], True),
+    ("partenaires", "type"): (["Institution", "Entreprise", "ONG / Association", "Particulier", "Autre"], True),
+    ("partenaires", "statut"): (["Actif", "En discussion", "Terminé", "Inactif"], True),
+    ("projets", "statut"): (["À planifier", "En cours", "En attente", "Terminée", "Annulée"], True),
+    ("courriers", "type"): (["Arrivée", "Départ"], True),
+    ("courriers", "statut"): (["À traiter", "En cours", "Traité", "Archivé"], True),
+    ("reunions", "type"): (["Assemblée générale", "Bureau exécutif", "Commission", "Autre"], True),
+    ("reunions", "statut"): (["À rédiger", "Rédigé", "Validé", "Archivé"], True),
+    ("transactions", "type"): (["Apport reçu", "Paiement versé"], False),
+}
+PUBLIC_FIELDS = ("nom", "description", "lieu", "echeance", "statut", "image")  # visibles sur le site public
+COMMON_PW = {"12345678", "123456789", "1234567890", "azerty123", "azertyuiop1", "qwerty123", "password1",
+             "motdepasse1", "admin1234", "admin12345", "adepharm1", "adepharm123", "adepharm2026", "abcd1234"}
+MODULES = (set(FIELDS) - {"transactions"}) | {"general"}
 
 
 def min_role(col):
@@ -66,17 +88,438 @@ def min_role(col):
 
 def allowed(col, role):
     return RANK[role] >= RANK[min_role(col)]
+USER_RE = re.compile(r"^[a-z0-9._-]{3,32}$")
+DUMMY_HASH = generate_password_hash("dummy")
 
 
-# ------------------------------------------------------------------ application
+# ================================================================== stockage
+class SqliteStore:
+    """Mode local : un simple fichier, aucune installation."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def _c(self):
+        c = sqlite3.connect(self.path, timeout=15)
+        c.row_factory = sqlite3.Row
+        return c
+
+    def init(self, admin_name, admin_hash):
+        with self._c() as c:
+            c.execute("""CREATE TABLE IF NOT EXISTS users (
+                username TEXT PRIMARY KEY, password_hash TEXT NOT NULL,
+                role TEXT NOT NULL)""")
+            if "display_name" not in [r["name"] for r in c.execute("PRAGMA table_info(users)")]:
+                c.execute("ALTER TABLE users ADD COLUMN display_name TEXT NOT NULL DEFAULT ''")
+            c.execute("""CREATE TABLE IF NOT EXISTS records (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, collection TEXT NOT NULL,
+                id TEXT NOT NULL, data TEXT NOT NULL, updated_by TEXT,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE (collection, id))""")
+            c.execute("""CREATE TABLE IF NOT EXISTS files (
+                id TEXT PRIMARY KEY, module TEXT NOT NULL, ref_id TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL, mime TEXT, size INTEGER, mandat TEXT, note TEXT, uploaded_by TEXT,
+                uploaded_at TEXT DEFAULT CURRENT_TIMESTAMP, removed INTEGER NOT NULL DEFAULT 0,
+                removed_by TEXT, data BLOB NOT NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT DEFAULT CURRENT_TIMESTAMP,
+                username TEXT, action TEXT NOT NULL, target TEXT, detail TEXT)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS sessions (
+                sid TEXT PRIMARY KEY, username TEXT NOT NULL, created INTEGER NOT NULL, seen INTEGER NOT NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS login_fail (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, ip TEXT, username TEXT)""")
+            if admin_hash and not c.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+                c.execute("INSERT OR IGNORE INTO users (username,password_hash,role) VALUES (?,?, 'president')",
+                          (admin_name, admin_hash))
+
+    def user(self, name):
+        with self._c() as c:
+            r = c.execute("SELECT * FROM users WHERE username=?", (name,)).fetchone()
+        return dict(r) if r else None
+
+    def users(self):
+        with self._c() as c:
+            return [dict(r) for r in c.execute("SELECT username, role, display_name FROM users ORDER BY username")]
+
+    def add_user(self, name, h, role, display=""):
+        with self._c() as c:
+            return c.execute("INSERT OR IGNORE INTO users (username,password_hash,role,display_name) VALUES (?,?,?,?)",
+                             (name, h, role, display)).rowcount > 0
+
+    def set_display(self, name, display):
+        with self._c() as c:
+            return c.execute("UPDATE users SET display_name=? WHERE username=?", (display, name)).rowcount > 0
+
+    def set_password(self, name, h):
+        with self._c() as c:
+            return c.execute("UPDATE users SET password_hash=? WHERE username=?", (h, name)).rowcount > 0
+
+    def del_user(self, name):
+        with self._c() as c:
+            c.execute("DELETE FROM users WHERE username=?", (name,))
+
+    def records(self):
+        with self._c() as c:
+            return [(r["collection"], r["id"], json.loads(r["data"]))
+                    for r in c.execute("SELECT collection, id, data FROM records ORDER BY seq")]
+
+    def add(self, col, rid, data, by):
+        with self._c() as c:
+            c.execute("INSERT INTO records (collection,id,data,updated_by) VALUES (?,?,?,?)",
+                      (col, rid, json.dumps(data, ensure_ascii=False), by))
+
+    def update(self, col, rid, data, by):
+        with self._c() as c:
+            return c.execute("""UPDATE records SET data=?, updated_by=?, updated_at=CURRENT_TIMESTAMP
+                                WHERE collection=? AND id=?""",
+                             (json.dumps(data, ensure_ascii=False), by, col, rid)).rowcount > 0
+
+    def delete(self, col, rid):
+        with self._c() as c:
+            c.execute("DELETE FROM records WHERE collection=? AND id=?", (col, rid))
+
+    def file_add(self, m, data):
+        with self._c() as c:
+            c.execute("INSERT INTO files (id,module,ref_id,name,mime,size,mandat,note,uploaded_by,data) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                      (m["id"], m["module"], m["ref_id"], m["name"], m["mime"], m["size"], m["mandat"], m["note"], m["by"], data))
+
+    def files(self, module=None, ref=None):
+        q, p = "SELECT id, module, ref_id, name, mime, size, mandat, note, uploaded_by, uploaded_at FROM files WHERE removed=0", []
+        if module:
+            q += " AND module=?"; p.append(module)
+        if ref is not None:
+            q += " AND ref_id=?"; p.append(ref)
+        with self._c() as c:
+            return [dict(r) for r in c.execute(q + " ORDER BY uploaded_at DESC", p)]
+
+    def file_get(self, fid):
+        with self._c() as c:
+            r = c.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
+        return dict(r) if r else None
+
+    def file_remove(self, fid, by):
+        with self._c() as c:
+            c.execute("UPDATE files SET removed=1, removed_by=? WHERE id=?", (by, fid))
+
+    def file_counts(self):
+        with self._c() as c:
+            return {(r[0], r[1]): r[2] for r in c.execute("SELECT module, ref_id, COUNT(*) FROM files WHERE removed=0 GROUP BY 1,2")}
+
+    def get(self, col, rid):
+        with self._c() as c:
+            r = c.execute("SELECT data FROM records WHERE collection=? AND id=?", (col, rid)).fetchone()
+        return json.loads(r["data"]) if r else None
+
+    def delete_partner_tx(self, pid):
+        with self._c() as c:
+            c.execute("DELETE FROM records WHERE collection='transactions' AND json_extract(data,'$.partenaire')=?", (pid,))
+
+    def replace_all(self, rows, by, cols):
+        with self._c() as c:  # une seule transaction ; seules les collections fournies sont remplacées
+            c.executemany("DELETE FROM records WHERE collection=?", [(x,) for x in cols])
+            c.executemany("""INSERT INTO records (collection,id,data,updated_by) VALUES (?,?,?,?)
+                             ON CONFLICT (collection,id) DO UPDATE SET data=excluded.data""",
+                          [(a, b, json.dumps(d, ensure_ascii=False), by) for a, b, d in rows])
+
+    def recent(self, limit=40):
+        with self._c() as c:
+            return [(r["collection"], json.loads(r["data"]), r["updated_by"], str(r["updated_at"]).replace(" ", "T") + "Z")
+                    for r in c.execute("""SELECT collection, data, updated_by, updated_at FROM records
+                                          WHERE collection <> 'config' ORDER BY updated_at DESC, seq DESC LIMIT ?""", (limit,))]
+
+    def audit_add(self, by, action, target, detail):
+        with self._c() as c:
+            c.execute("INSERT INTO audit (username,action,target,detail) VALUES (?,?,?,?)",
+                      (by, action, target, detail))
+
+    def audit_list(self, limit=1000):
+        with self._c() as c:
+            return [dict(r) for r in c.execute(
+                "SELECT id, at, username, action, target, detail FROM audit ORDER BY id DESC LIMIT ?", (limit,))]
+
+    def audit_delete(self, aid):
+        with self._c() as c:
+            return c.execute("DELETE FROM audit WHERE id=?", (aid,)).rowcount > 0
+
+    def audit_clear(self):
+        with self._c() as c:
+            return c.execute("DELETE FROM audit").rowcount
+
+    # --- sessions (côté serveur : révocables)
+    def session_create(self, sid, name, now):
+        with self._c() as c:
+            c.execute("INSERT INTO sessions (sid,username,created,seen) VALUES (?,?,?,?)", (sid, name, now, now))
+
+    def session_get(self, sid):
+        with self._c() as c:
+            r = c.execute("""SELECT u.username, u.role, u.display_name, s.created, s.seen FROM sessions s
+                             JOIN users u ON u.username = s.username WHERE s.sid=?""", (sid,)).fetchone()
+        return dict(r) if r else None
+
+    def session_touch(self, sid, now):
+        with self._c() as c:
+            c.execute("UPDATE sessions SET seen=? WHERE sid=?", (now, sid))
+
+    def session_delete(self, sid):
+        with self._c() as c:
+            c.execute("DELETE FROM sessions WHERE sid=?", (sid,))
+
+    def sessions_revoke(self, name, keep=None):
+        with self._c() as c:
+            c.execute("DELETE FROM sessions WHERE username=? AND sid <> ?", (name, keep or ""))
+
+    def sessions_purge(self, created_before, seen_before):
+        with self._c() as c:
+            c.execute("DELETE FROM sessions WHERE created < ? OR seen < ?", (created_before, seen_before))
+
+    # --- tentatives de connexion échouées
+    def fail_add(self, ip, name, now):
+        with self._c() as c:
+            c.execute("INSERT INTO login_fail (at,ip,username) VALUES (?,?,?)", (now, ip, name))
+            c.execute("DELETE FROM login_fail WHERE at < ?", (now - 86400,))
+
+    def fail_stat(self, since, ip, name=None):
+        q, p = "SELECT COUNT(*), MIN(at) FROM login_fail WHERE at > ? AND ip = ?", [since, ip]
+        if name is not None:
+            q += " AND username = ?"; p.append(name)
+        with self._c() as c:
+            n, first = c.execute(q, p).fetchone()
+        return n, first
+
+    def fail_clear(self, ip, name):
+        with self._c() as c:
+            c.execute("DELETE FROM login_fail WHERE ip=? AND username=?", (ip, name))
+
+    def files_total(self):
+        with self._c() as c:
+            return c.execute("SELECT COALESCE(SUM(size),0) FROM files").fetchone()[0]
+
+    def ping(self):
+        with self._c() as c:
+            c.execute("SELECT 1")
+
+
+class PgStore:
+    """Production : PostgreSQL externe, partagé par toutes les instances."""
+
+    def __init__(self, url):
+        from psycopg.rows import dict_row
+        from psycopg.types.json import Jsonb
+        from psycopg_pool import ConnectionPool
+        self.Jsonb = Jsonb
+        self.pool = ConnectionPool(
+            url, min_size=1, max_size=5,
+            kwargs={"autocommit": True, "prepare_threshold": None, "row_factory": dict_row},
+            check=ConnectionPool.check_connection,  # reconnecte si la base s'est endormie
+            open=False)
+
+    def init(self, admin_name, admin_hash):
+        self.pool.open(wait=True, timeout=30)
+        with self.pool.connection() as c:
+            c.execute("SELECT pg_advisory_lock(727001)")  # une seule instance initialise à la fois
+            try:
+                c.execute("""CREATE TABLE IF NOT EXISTS users (
+                    username TEXT PRIMARY KEY, password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL)""")
+                c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS display_name TEXT NOT NULL DEFAULT ''")
+                c.execute("""CREATE TABLE IF NOT EXISTS records (
+                    collection TEXT NOT NULL, id TEXT NOT NULL, data JSONB NOT NULL,
+                    seq BIGSERIAL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_by TEXT, PRIMARY KEY (collection, id))""")
+                c.execute("CREATE INDEX IF NOT EXISTS records_seq_idx ON records (seq)")
+                c.execute("ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check")
+                c.execute("""CREATE TABLE IF NOT EXISTS files (
+                    id TEXT PRIMARY KEY, module TEXT NOT NULL, ref_id TEXT NOT NULL DEFAULT '',
+                    name TEXT NOT NULL, mime TEXT, size INTEGER, mandat TEXT, note TEXT, uploaded_by TEXT,
+                    uploaded_at TIMESTAMPTZ DEFAULT now(), removed INTEGER NOT NULL DEFAULT 0,
+                    removed_by TEXT, data BYTEA NOT NULL)""")
+                c.execute("""CREATE TABLE IF NOT EXISTS audit (
+                    id BIGSERIAL PRIMARY KEY, at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    username TEXT, action TEXT NOT NULL, target TEXT, detail TEXT)""")
+                c.execute("""CREATE TABLE IF NOT EXISTS sessions (
+                    sid TEXT PRIMARY KEY, username TEXT NOT NULL, created BIGINT NOT NULL, seen BIGINT NOT NULL)""")
+                c.execute("""CREATE TABLE IF NOT EXISTS login_fail (
+                    id BIGSERIAL PRIMARY KEY, at BIGINT NOT NULL, ip TEXT, username TEXT)""")
+                c.execute("CREATE INDEX IF NOT EXISTS login_fail_idx ON login_fail (ip, at)")
+                if admin_hash and not c.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+                    c.execute("INSERT INTO users (username,password_hash,role) VALUES (%s,%s,'president') ON CONFLICT DO NOTHING",
+                              (admin_name, admin_hash))
+            finally:
+                c.execute("SELECT pg_advisory_unlock(727001)")
+
+    def user(self, name):
+        with self.pool.connection() as c:
+            return c.execute("SELECT * FROM users WHERE username=%s", (name,)).fetchone()
+
+    def users(self):
+        with self.pool.connection() as c:
+            return c.execute("SELECT username, role, display_name FROM users ORDER BY username").fetchall()
+
+    def add_user(self, name, h, role, display=""):
+        with self.pool.connection() as c:
+            return c.execute("INSERT INTO users (username,password_hash,role,display_name) VALUES (%s,%s,%s,%s) "
+                             "ON CONFLICT DO NOTHING RETURNING username", (name, h, role, display)).fetchone() is not None
+
+    def set_display(self, name, display):
+        with self.pool.connection() as c:
+            return c.execute("UPDATE users SET display_name=%s WHERE username=%s RETURNING username",
+                             (display, name)).fetchone() is not None
+
+    def set_password(self, name, h):
+        with self.pool.connection() as c:
+            return c.execute("UPDATE users SET password_hash=%s WHERE username=%s RETURNING username",
+                             (h, name)).fetchone() is not None
+
+    def del_user(self, name):
+        with self.pool.connection() as c:
+            c.execute("DELETE FROM users WHERE username=%s", (name,))
+
+    def records(self):
+        with self.pool.connection() as c:
+            return [(r["collection"], r["id"], r["data"])
+                    for r in c.execute("SELECT collection, id, data FROM records ORDER BY seq")]
+
+    def add(self, col, rid, data, by):
+        with self.pool.connection() as c:
+            c.execute("INSERT INTO records (collection,id,data,updated_by) VALUES (%s,%s,%s,%s)",
+                      (col, rid, self.Jsonb(data), by))
+
+    def update(self, col, rid, data, by):
+        with self.pool.connection() as c:
+            return c.execute("""UPDATE records SET data=%s, updated_at=now(), updated_by=%s
+                                WHERE collection=%s AND id=%s RETURNING id""",
+                             (self.Jsonb(data), by, col, rid)).fetchone() is not None
+
+    def delete(self, col, rid):
+        with self.pool.connection() as c:
+            c.execute("DELETE FROM records WHERE collection=%s AND id=%s", (col, rid))
+
+    def file_add(self, m, data):
+        with self.pool.connection() as c:
+            c.execute("INSERT INTO files (id,module,ref_id,name,mime,size,mandat,note,uploaded_by,data) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                      (m["id"], m["module"], m["ref_id"], m["name"], m["mime"], m["size"], m["mandat"], m["note"], m["by"], data))
+
+    def files(self, module=None, ref=None):
+        q, p = "SELECT id, module, ref_id, name, mime, size, mandat, note, uploaded_by, uploaded_at FROM files WHERE removed=0", []
+        if module:
+            q += " AND module=%s"; p.append(module)
+        if ref is not None:
+            q += " AND ref_id=%s"; p.append(ref)
+        with self.pool.connection() as c:
+            return c.execute(q + " ORDER BY uploaded_at DESC", p).fetchall()
+
+    def file_get(self, fid):
+        with self.pool.connection() as c:
+            return c.execute("SELECT * FROM files WHERE id=%s", (fid,)).fetchone()
+
+    def file_remove(self, fid, by):
+        with self.pool.connection() as c:
+            c.execute("UPDATE files SET removed=1, removed_by=%s WHERE id=%s", (by, fid))
+
+    def file_counts(self):
+        with self.pool.connection() as c:
+            return {(r["module"], r["ref_id"]): r["n"] for r in c.execute("SELECT module, ref_id, COUNT(*) AS n FROM files WHERE removed=0 GROUP BY 1,2")}
+
+    def get(self, col, rid):
+        with self.pool.connection() as c:
+            r = c.execute("SELECT data FROM records WHERE collection=%s AND id=%s", (col, rid)).fetchone()
+        return r["data"] if r else None
+
+    def delete_partner_tx(self, pid):
+        with self.pool.connection() as c:
+            c.execute("DELETE FROM records WHERE collection='transactions' AND data->>'partenaire'=%s", (pid,))
+
+    def replace_all(self, rows, by, cols):
+        with self.pool.connection() as c, c.transaction():
+            c.execute("DELETE FROM records WHERE collection = ANY(%s)", (list(cols),))
+            with c.cursor() as cur:
+                cur.executemany("""INSERT INTO records (collection,id,data,updated_by) VALUES (%s,%s,%s,%s)
+                                   ON CONFLICT (collection,id) DO UPDATE SET data=EXCLUDED.data""",
+                                [(a, b, self.Jsonb(d), by) for a, b, d in rows])
+
+    def recent(self, limit=40):
+        with self.pool.connection() as c:
+            return [(r["collection"], r["data"], r["updated_by"], r["updated_at"].isoformat())
+                    for r in c.execute("""SELECT collection, data, updated_by, updated_at FROM records
+                                          WHERE collection <> 'config' ORDER BY updated_at DESC, seq DESC LIMIT %s""", (limit,)).fetchall()]
+
+    def audit_add(self, by, action, target, detail):
+        with self.pool.connection() as c:
+            c.execute("INSERT INTO audit (username,action,target,detail) VALUES (%s,%s,%s,%s)",
+                      (by, action, target, detail))
+
+    def audit_list(self, limit=1000):
+        with self.pool.connection() as c:
+            return c.execute(
+                "SELECT id, at, username, action, target, detail FROM audit ORDER BY id DESC LIMIT %s",
+                (limit,)).fetchall()
+
+    def audit_delete(self, aid):
+        with self.pool.connection() as c:
+            return c.execute("DELETE FROM audit WHERE id=%s RETURNING id", (aid,)).fetchone() is not None
+
+    def audit_clear(self):
+        with self.pool.connection() as c:
+            return c.execute("DELETE FROM audit").rowcount
+
+    # --- sessions (côté serveur : révocables)
+    def session_create(self, sid, name, now):
+        with self.pool.connection() as c:
+            c.execute("INSERT INTO sessions (sid,username,created,seen) VALUES (%s,%s,%s,%s)", (sid, name, now, now))
+
+    def session_get(self, sid):
+        with self.pool.connection() as c:
+            return c.execute("""SELECT u.username, u.role, u.display_name, s.created, s.seen FROM sessions s
+                                JOIN users u ON u.username = s.username WHERE s.sid=%s""", (sid,)).fetchone()
+
+    def session_touch(self, sid, now):
+        with self.pool.connection() as c:
+            c.execute("UPDATE sessions SET seen=%s WHERE sid=%s", (now, sid))
+
+    def session_delete(self, sid):
+        with self.pool.connection() as c:
+            c.execute("DELETE FROM sessions WHERE sid=%s", (sid,))
+
+    def sessions_revoke(self, name, keep=None):
+        with self.pool.connection() as c:
+            c.execute("DELETE FROM sessions WHERE username=%s AND sid <> %s", (name, keep or ""))
+
+    def sessions_purge(self, created_before, seen_before):
+        with self.pool.connection() as c:
+            c.execute("DELETE FROM sessions WHERE created < %s OR seen < %s", (created_before, seen_before))
+
+    # --- tentatives de connexion échouées
+    def fail_add(self, ip, name, now):
+        with self.pool.connection() as c:
+            c.execute("INSERT INTO login_fail (at,ip,username) VALUES (%s,%s,%s)", (now, ip, name))
+            c.execute("DELETE FROM login_fail WHERE at < %s", (now - 86400,))
+
+    def fail_stat(self, since, ip, name=None):
+        q, p = "SELECT COUNT(*) AS n, MIN(at) AS first FROM login_fail WHERE at > %s AND ip = %s", [since, ip]
+        if name is not None:
+            q += " AND username = %s"; p.append(name)
+        with self.pool.connection() as c:
+            r = c.execute(q, p).fetchone()
+        return r["n"], r["first"]
+
+    def fail_clear(self, ip, name):
+        with self.pool.connection() as c:
+            c.execute("DELETE FROM login_fail WHERE ip=%s AND username=%s", (ip, name))
+
+    def files_total(self):
+        with self.pool.connection() as c:
+            return int(c.execute("SELECT COALESCE(SUM(size),0) AS t FROM files").fetchone()["t"])
+
+    def ping(self):
+        with self.pool.connection() as c:
+            c.execute("SELECT 1")
+
+
 def secret_key():
-    configured = os.environ.get("SECRET_KEY", "")
-    if configured:
-        if PRODUCTION and len(configured) < 32:
-            raise RuntimeError("SECRET_KEY doit contenir au moins 32 caractères en production.")
-        return configured
-    if PRODUCTION:
-        raise RuntimeError("SECRET_KEY est obligatoire en production.")
+    s = os.environ.get("SECRET_KEY")
+    if s:
+        return s
+    if not LOCAL:
+        raise RuntimeError("SECRET_KEY est obligatoire en production (identique sur toutes les instances).")
     path = os.path.join(BASE, ".secret_key")
     if not os.path.exists(path):
         with open(path, "w") as f:
@@ -85,21 +528,30 @@ def secret_key():
         return f.read().strip()
 
 
+store = SqliteStore(os.environ.get("LOCAL_DB", os.path.join(BASE, "adepharm-local.db"))) if LOCAL \
+    else PgStore(DATABASE_URL)
+
+ADMIN_NAME = os.environ.get("ADMIN_USERNAME", "admin").strip().lower()
+ADMIN_PW = os.environ.get("ADMIN_PASSWORD") or ("admin1234" if LOCAL else None)
+store.init(ADMIN_NAME, generate_password_hash(ADMIN_PW) if ADMIN_PW else None)
+
 app = Flask(__name__, static_folder="static", static_url_path="/static")
 app.config.update(
     SECRET_KEY=secret_key(),
-    SESSION_COOKIE_NAME="adepharm" if LOCAL else "__Host-adepharm",  # __Host- : cookie lié au site, jamais envoyé en clair
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=not LOCAL,
-    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+    SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "0" if LOCAL else "1") == "1",  # sécurisé par défaut en ligne
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
     MAX_CONTENT_LENGTH=12 * 1024 * 1024,
     SEND_FILE_MAX_AGE_DEFAULT=0,
 )
-if not LOCAL:
-    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)  # vraie adresse IP derrière le proxy de Render
 
-DUMMY_HASH = generate_password_hash("dummy")  # temps de réponse identique si l'identifiant n'existe pas
+
+if os.environ.get("TRUST_PROXY", "0" if LOCAL else "1") == "1":  # Render place un relais devant l'application
+    hops = int(os.environ.get("TRUST_PROXY_HOPS", "1"))
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=hops, x_proto=hops, x_host=hops)
+if not LOCAL and (not ADMIN_PW or len(ADMIN_PW) < 10 or ADMIN_PW in ("mot-de-passe-solide", "change-me")):
+    logging.getLogger("adepharm").warning("ADMIN_PASSWORD absent ou faible : choisissez un mot de passe long et unique.")
 
 
 class ApiError(Exception):
@@ -117,57 +569,39 @@ def _too_big(_):
     return jsonify(error="Fichier trop volumineux"), 413
 
 
-@app.errorhandler(500)
-def _server_error(_):
-    return jsonify(error="Erreur interne du serveur"), 500
-
-
-# ------------------------------------------------------------------ sécurité : CSRF, accès, en-têtes
-@app.before_request
-def csrf_protect():
-    """Toute requête qui modifie des données doit renvoyer le jeton de la session (en-tête X-CSRF-Token)."""
-    if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.path.startswith("/api/") and request.path != "/api/login":
-        sent, real = request.headers.get("X-CSRF-Token", ""), session.get("csrf", "")
-        if not real or not hmac.compare_digest(sent.encode(), real.encode()):
-            raise ApiError("Jeton de sécurité invalide : rechargez la page.", 403)
+# ================================================================== authentification
+def current_session():
+    """Session valide côté serveur (révoquée à la déconnexion, au changement de mot de passe, à la suppression du compte)."""
+    sid = session.get("sid")
+    if not sid:
+        return None
+    r, now = store.session_get(sid), int(time.time())
+    if not r:
+        return None
+    if now - r["created"] > SESSION_ABS or now - r["seen"] > SESSION_IDLE:
+        store.session_delete(sid)
+        return None
+    if now - r["seen"] > 60:
+        store.session_touch(sid, now)
+    return r
 
 
 def need(role):
-    """Décorateur obligatoire sur toute route /api/ non publique : connexion + rôle minimum."""
     def deco(f):
         @wraps(f)
         def wrapper(*a, **k):
-            name = session.get("u")
-            rows = db.run("SELECT username, role FROM users WHERE username=?", name) if name else []
-            if not rows:  # le rôle est relu en base à chaque requête : un changement s'applique tout de suite
+            row = current_session()  # compte et rôle relus à chaque requête
+            if not row:
                 raise ApiError("Non connecté", 401)
-            if RANK[rows[0]["role"]] < RANK[role]:
+            if RANK[row["role"]] < RANK[role]:
                 raise ApiError("Droits insuffisants", 403)
-            g.user = rows[0]
+            g.sid = session["sid"]
+            g.user = {"username": row["username"], "role": row["role"], "display_name": row["display_name"] or ""}
             return f(*a, **k)
         return wrapper
     return deco
 
 
-@app.after_request
-def secure_headers(r):
-    csp = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-           "font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; "
-           "frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
-    if request.path == "/projets":  # page publique : script intégré + images des projets (https)
-        csp = csp.replace("script-src 'self'", "script-src 'self' 'unsafe-inline'").replace("img-src 'self' data:", "img-src 'self' data: https:")
-    r.headers.setdefault("Content-Security-Policy", csp)
-    r.headers["X-Content-Type-Options"] = "nosniff"
-    r.headers["X-Frame-Options"] = "DENY"
-    r.headers["Referrer-Policy"] = "same-origin"
-    if not LOCAL:
-        r.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
-    if (request.path.startswith("/api/") or request.path == "/") and "Cache-Control" not in r.headers:
-        r.headers["Cache-Control"] = "no-store"
-    return r
-
-
-# ------------------------------------------------------------------ outils
 def body():
     d = request.get_json(silent=True)
     if not isinstance(d, dict):
@@ -175,37 +609,103 @@ def body():
     return d
 
 
-def check_pw(p):
-    # Politique renforcée pour tous les nouveaux mots de passe et réinitialisations.
-    if not isinstance(p, str) or not 12 <= len(p) <= 200:
-        raise ApiError("Mot de passe : 12 caractères minimum (200 maximum).")
+def label(col, d):
+    """Texte court identifiant une ligne (1er champ renseigné) pour le journal d'audit."""
+    for k in FIELDS.get(col, {}):
+        if d.get(k):
+            return str(d[k])[:80]
+    return ""
 
 
-def log(q, action, module="", rid="", old=None, new=None):
-    """Écrit dans le journal d'audit, dans la MÊME transaction que l'opération."""
-    db.audit(q, g.user["username"], action, module, rid, old, new, request.remote_addr)
+def audit(action, target="", detail="", by=None):
+    """Enregistre une action dans le journal d'audit. Ne doit jamais faire échouer la requête."""
+    try:
+        who = by or (g.user["username"] if getattr(g, "user", None) else "?")
+        store.audit_add(who, action, str(target)[:120], str(detail)[:300])
+    except Exception:
+        app.logger.exception("audit: écriture impossible")
 
 
-def log_now(actor, action, **kw):
-    db.atomic(lambda q: db.audit(q, actor, action, kw.get("module", ""), kw.get("rid", ""), None, kw.get("new"), request.remote_addr), lock=True)
+def check_pw(p, username=""):
+    if not isinstance(p, str) or len(p) < 8:
+        raise ApiError("8 caractères minimum.")
+    if len(p) > 128:
+        raise ApiError("128 caractères maximum.")
+    if not (re.search(r"[A-Za-z]", p) and re.search(r"\d", p)):
+        raise ApiError("Le mot de passe doit contenir des lettres et des chiffres.")
+    if p.lower() in COMMON_PW or (len(username) >= 3 and username.lower() in p.lower()):
+        raise ApiError("Mot de passe trop facile à deviner : choisissez-en un autre.")
 
 
-def changes(old, new):
-    """Seulement les champs modifiés ; téléphone/email masqués."""
-    o, n = {}, {}
-    for k in set(old or {}) | set(new or {}):
-        a, b = (old or {}).get(k), (new or {}).get(k)
-        if a == b or (a in (None, "") and b in (None, "")):
-            continue
-        if a not in (None, ""):
-            o[k] = "***" if k in MASK else a
-        if b not in (None, ""):
-            n[k] = "***" if k in MASK else b
-    return o or None, n or None
+def client_ip():
+    return (request.remote_addr or "?")[:64]
 
 
-def clean(col, d):
-    """Validation stricte des données reçues : types, bornes, dates, email, listes de valeurs."""
+@app.post("/api/login")
+def login():
+    d = body()
+    name, ip, now = str(d.get("username", "")).strip().lower()[:64], client_ip(), int(time.time())
+    # Limitation des essais : par (adresse, compte) et par adresse, avant même de vérifier le mot de passe
+    since = now - LOGIN_WINDOW
+    n_user, first_user = store.fail_stat(since, ip, name)
+    n_ip, first_ip = store.fail_stat(since, ip)
+    if n_user >= LOGIN_MAX_USER_IP or n_ip >= LOGIN_MAX_IP:
+        first = first_user if n_user >= LOGIN_MAX_USER_IP else first_ip
+        wait = max(1, -(-(first + LOGIN_WINDOW - now) // 60))
+        raise ApiError(f"Trop de tentatives. Réessayez dans {wait} minute{'s' if wait > 1 else ''}.", 429)
+    u = store.user(name)
+    ok = check_password_hash(u["password_hash"] if u else DUMMY_HASH, str(d.get("password", "")))
+    if not (ok and u):
+        store.fail_add(ip, name if u else "", now)
+        if u:  # on ne journalise que les vrais comptes : pas de pollution, pas de mot de passe saisi par erreur
+            audit("Connexion échouée", by=name, detail=f"IP {ip}")
+            if n_user + 1 >= LOGIN_MAX_USER_IP:
+                audit("Verrouillage temporaire (trop d'essais)", name, f"IP {ip}", by=name)
+        raise ApiError("Identifiant ou mot de passe incorrect.", 401)
+    store.fail_clear(ip, name)
+    store.sessions_purge(now - SESSION_ABS, now - SESSION_IDLE)
+    session.clear()
+    session.permanent = True
+    sid = secrets.token_urlsafe(32)
+    store.session_create(sid, u["username"], now)
+    session["sid"] = sid
+    audit("Connexion", by=u["username"], detail=f"IP {ip}")
+    return jsonify(username=u["username"], role=u["role"], display_name=u.get("display_name") or "")
+
+
+@app.post("/api/logout")
+def logout():
+    row = current_session()
+    if row:
+        audit("Déconnexion", by=row["username"])
+        store.session_delete(session["sid"])
+    session.clear()
+    return jsonify(ok=True)
+
+
+@app.get("/api/me")
+@need("lecteur")
+def me():
+    return jsonify(g.user)
+
+
+@app.post("/api/password")
+@need("lecteur")
+def change_password():
+    d = body()
+    check_pw(d.get("new"), g.user["username"])
+    row = store.user(g.user["username"])
+    if not check_password_hash(row["password_hash"], str(d.get("old", ""))):
+        raise ApiError("Ancien mot de passe incorrect.", 403)
+    store.set_password(g.user["username"], generate_password_hash(d["new"]))
+    store.sessions_revoke(g.user["username"], keep=g.sid)  # les autres appareils doivent se reconnecter
+    audit("Mot de passe modifié", g.user["username"])
+    return jsonify(ok=True)
+
+
+# ================================================================== données
+def clean(col, d, strict=False):
+    """Nettoie une ligne. strict=True (saisie) : refuse dates, listes et nombres invalides ; strict=False (restauration) : tolérant."""
     if not isinstance(d, dict):
         raise ApiError("Données invalides")
     out = {}
@@ -213,28 +713,31 @@ def clean(col, d):
         v = d.get(k)
         if ty == "n":
             try:
-                n = float(v or 0)
-            except (TypeError, ValueError):
-                raise ApiError(f"Nombre invalide : {k}")
-            if not 0 <= n <= 10**12:
-                raise ApiError(f"Valeur hors limites : {k}")
-            v = int(n) if n == int(n) else round(n, 2)
+                v = float(v or 0)
+                v = int(v) if v == int(v) else v
+            except (TypeError, ValueError, OverflowError):
+                v = 0
         else:
-            v = CTRL.sub("", str(v if v is not None else "")).strip()[: 2000 if k in LONG_FIELDS else 500]
-            if k in DATE_FIELDS and v:
-                try:
-                    datetime.strptime(v, "%Y-%m-%d")
-                except ValueError:
-                    raise ApiError("Date invalide (format AAAA-MM-JJ).")
-            if k == "email" and v and not EMAIL.match(v):
-                raise ApiError("Adresse email invalide.")
-            if (col, k) in CHOICES and v not in CHOICES[(col, k)]:
-                raise ApiError(f"Valeur non autorisée pour « {k} ».")
+            v = str(v if v is not None else "")[: 2000 if k in ("description", "ordre") else 500]
         out[k] = v
     if col == "projets":
-        img = out["image"]
-        out["image"] = img if img.lower().startswith(("https://", "http://")) else ""
+        out["avancement"] = max(0, min(100, out["avancement"]))
+        img = out["image"].strip()
+        out["image"] = img if img.lower().startswith("https://") else ""  # https uniquement
         out["publie"] = "Oui" if out["publie"] == "Oui" else "Non"
+    if strict:
+        for k, ty in FIELDS[col].items():
+            if ty == "n" and not (0 <= out[k] <= 1e12):
+                raise ApiError(f"Valeur invalide pour « {k} » : un nombre positif est attendu.")
+        dk = DATE_FIELDS.get(col)
+        if dk and out[dk]:
+            try:
+                datetime.strptime(out[dk], "%Y-%m-%d")
+            except ValueError:
+                raise ApiError("Date invalide (format AAAA-MM-JJ).")
+        for (c, k), (opts, empty_ok) in ENUMS.items():
+            if c == col and not (out[k] == "" and empty_ok) and out[k] not in opts:
+                raise ApiError(f"Valeur non autorisée pour « {k} ».")
     return out
 
 
@@ -245,84 +748,31 @@ def check_col(col):
         raise ApiError("Droits insuffisants", 403)
 
 
-def ensure_partner(q, pid):  # relation transactions -> partenaires
-    if not pid or not q("SELECT 1 FROM records WHERE collection='partenaires' AND id=?", pid):
-        raise ApiError("Partenaire introuvable.")
-
-
-# ------------------------------------------------------------------ connexion
-def too_many_attempts(name, ip):
-    since = (datetime.now(timezone.utc) - LOGIN_WINDOW).strftime("%Y-%m-%dT%H:%M:%S")
-    r = db.run("SELECT COUNT(*) AS a, SUM(CASE WHEN actor=? THEN 1 ELSE 0 END) AS b FROM audit "
-               "WHERE action='login_failed' AND at>? AND ip=?", name, since, ip or "")[0]
-    return (r["b"] or 0) >= 5 or r["a"] >= 30  # 5 échecs par identifiant+adresse, 30 par adresse, sur 15 min
-
-
-@app.post("/api/login")
-def login():
-    d = body()
-    name, pw, ip = str(d.get("username", "")).strip().lower()[:64], str(d.get("password", ""))[:256], request.remote_addr
-    if too_many_attempts(name, ip):
-        raise ApiError("Trop de tentatives. Réessayez dans 15 minutes.", 429)
-    rows = db.run("SELECT username, password_hash, role FROM users WHERE username=?", name)
-    u = rows[0] if rows else None
-    if not (check_password_hash(u["password_hash"] if u else DUMMY_HASH, pw) and u):
-        log_now(name, "login_failed")
-        raise ApiError("Identifiant ou mot de passe incorrect.", 401)
-    session.clear()
-    session.permanent = True
-    session["u"], session["csrf"] = u["username"], secrets.token_urlsafe(24)
-    log_now(u["username"], "login")
-    return jsonify(username=u["username"], role=u["role"], csrf=session["csrf"])
-
-
-@app.post("/api/logout")
-def logout():
-    if session.get("u"):
-        log_now(session["u"], "logout")
-    session.clear()
-    return jsonify(ok=True)
-
-
-@app.get("/api/me")
-@need("lecteur")
-def me():
-    session.setdefault("csrf", secrets.token_urlsafe(24))  # sessions ouvertes avant la mise à jour
-    return jsonify(**g.user, csrf=session["csrf"])
-
-
-@app.post("/api/password")
-@need("lecteur")
-def change_password():
-    d = body()
-    check_pw(d.get("new"))
-
-    def op(q):
-        row = q("SELECT password_hash FROM users WHERE username=?", g.user["username"])[0]
-        if not check_password_hash(row["password_hash"], str(d.get("old", ""))):
-            raise ApiError("Ancien mot de passe incorrect.", 403)
-        q("UPDATE users SET password_hash=? WHERE username=?", generate_password_hash(d["new"]), g.user["username"])
-        log(q, "password_change", "users", g.user["username"])
-    db.atomic(op, lock=True)
-    return jsonify(ok=True)
-
-
-# ------------------------------------------------------------------ données
-def current_mandat():
-    r = db.run("SELECT data FROM records WHERE collection='config' AND id='mandat'")
-    return (db.unjs(r[0]["data"]).get("v") if r else None) or f"Bureau {datetime.now().year}"
-
-
 @app.get("/api/data")
 @need("lecteur")
 def all_data():
     out = {k: [] for k in FIELDS}
-    for r in db.run("SELECT collection, id, data FROM records ORDER BY seq"):  # une seule requête pour tout
-        if r["collection"] in out and allowed(r["collection"], g.user["role"]):
-            out[r["collection"]].append({"id": r["id"], **db.unjs(r["data"])})
-    counts = db.run("SELECT module, ref_id, COUNT(*) AS n FROM files WHERE removed=0 GROUP BY module, ref_id")
-    out["_files"] = {f"{c['module']}:{c['ref_id']}": c["n"] for c in counts if allowed(c["module"], g.user["role"])}
+    for col, rid, data in store.records():
+        if col in out and allowed(col, g.user["role"]):
+            out[col].append({"id": rid, **data})
+    out["_files"] = {f"{m}:{r}": n for (m, r), n in store.file_counts().items() if allowed(m, g.user["role"])}
     out["_mandat"] = current_mandat()
+    out["_logo"] = logo_version()
+    if g.user["role"] == "president":
+        snap = store.get("config", "snapshot")
+        out["_snapshot"] = {"at": snap["at"], "by": snap["by"]} if snap else None
+    rec = []
+    for col, data, by, at in store.recent():
+        if col in FIELDS and allowed(col, g.user["role"]):
+            if col == "transactions":
+                p = store.get("partenaires", data.get("partenaire", "")) or {}
+                lab = f'{p.get("nom", "Partenaire")} · {data.get("montant", 0):,} FCFA'.replace(",", " ")
+            else:
+                lab = label(col, data)
+            rec.append({"col": col, "label": lab, "by": by, "at": at})
+        if len(rec) >= 8:
+            break
+    out["_recent"] = rec
     return jsonify(out)
 
 
@@ -330,16 +780,13 @@ def all_data():
 @need("contributeur")
 def create(col):
     check_col(col)
-    data, rid = clean(col, body()), uuid.uuid4().hex[:12]
+    data, rid = clean(col, body(), strict=True), uuid.uuid4().hex[:12]
+    if col == "transactions" and not data["partenaire"]:
+        raise ApiError("Partenaire manquant")
     if col == "projets" and g.user["role"] != "president":
         data["publie"] = "Non"  # seul l'administrateur publie
-
-    def op(q):  # opération + journal : tout ou rien
-        if col == "transactions":
-            ensure_partner(q, data["partenaire"])
-        q("INSERT INTO records (collection, id, data, updated_by) VALUES (?,?,?,?)", col, rid, db.js(data), g.user["username"])
-        log(q, "create", col, rid, *changes(None, data))
-    db.atomic(op, lock=True)
+    store.add(col, rid, data, g.user["username"])
+    audit("Création", col, label(col, data))
     return jsonify({"id": rid, **data}), 201
 
 
@@ -347,21 +794,19 @@ def create(col):
 @need("contributeur")
 def update(col, rid):
     check_col(col)
-    data = clean(col, body())
-
-    def op(q):
-        r = q("SELECT data FROM records WHERE collection=? AND id=?", col, rid)
-        if not r:
-            raise ApiError("Ligne introuvable (supprimée par un autre utilisateur ?)", 404)
-        old = db.unjs(r[0]["data"])
-        if col == "projets" and g.user["role"] != "president":
-            data["publie"] = old.get("publie", "Non")
-        if col == "transactions":
-            ensure_partner(q, data["partenaire"])
-        q("UPDATE records SET data=?, updated_at=CURRENT_TIMESTAMP, updated_by=? WHERE collection=? AND id=?",
-          db.js(data), g.user["username"], col, rid)
-        log(q, "update", col, rid, *changes(old, data))
-    db.atomic(op, lock=True)
+    data = clean(col, body(), strict=True)
+    if col == "transactions" and not data["partenaire"]:
+        raise ApiError("Partenaire manquant")
+    if col == "projets" and g.user["role"] != "president":
+        old = store.get(col, rid) or {}
+        data["publie"] = old.get("publie", "Non")
+        if data["publie"] == "Oui" and any(data.get(k) != old.get(k) for k in PUBLIC_FIELDS):
+            # un projet publié, modifié par un non-administrateur, repasse hors ligne jusqu'à validation du président
+            data["publie"] = "Non"
+            audit("Projet retiré du site public (modifié, à revalider)", "projets", label(col, data))
+    if not store.update(col, rid, data, g.user["username"]):
+        raise ApiError("Ligne introuvable (supprimée par un autre utilisateur ?)", 404)
+    audit("Modification", col, label(col, data))
     return jsonify({"id": rid, **data})
 
 
@@ -369,20 +814,10 @@ def update(col, rid):
 @need("president")
 def delete(col, rid):
     check_col(col)
-
-    def op(q):
-        r = q("SELECT data FROM records WHERE collection=? AND id=?", col, rid)
-        if not r:
-            return
-        q("DELETE FROM records WHERE collection=? AND id=?", col, rid)
-        log(q, "delete", col, rid, *changes(db.unjs(r[0]["data"]), None))
-        if col == "partenaires":  # supprime aussi ses transactions, dans la même transaction
-            ids = [t["id"] for t in q("SELECT id, data FROM records WHERE collection='transactions'")
-                   if db.unjs(t["data"]).get("partenaire") == rid]
-            if ids:
-                q("DELETE FROM records WHERE collection='transactions' AND id IN (%s)" % ",".join("?" * len(ids)), *ids)
-                log(q, "delete", "transactions", rid, {"supprimées avec le partenaire": len(ids)}, None)
-    db.atomic(op, lock=True)
+    audit("Suppression", col, label(col, store.get(col, rid) or {}))
+    store.delete(col, rid)
+    if col == "partenaires":  # supprime aussi les transactions du partenaire
+        store.delete_partner_tx(rid)
     return jsonify(ok=True)
 
 
@@ -390,132 +825,183 @@ def delete(col, rid):
 @need("president")
 def restore():
     d = body()
-    if not any(k in d for k in FIELDS) or not all(isinstance(d[k], list) for k in FIELDS if k in d):
+    cols = [k for k in FIELDS if k in d]  # seules les collections présentes dans le fichier sont remplacées
+    if not cols or not all(isinstance(d[k], list) for k in cols):
         raise ApiError("Fichier de sauvegarde non valide")
     rows = []
-    seen = set()
-    partner_ids = set()
-    transaction_items = []
-    total = 0
-    for col in FIELDS:
-        for item in d.get(col, []):
-            total += 1
-            if total > 10000 or not isinstance(item, dict):
-                raise ApiError("Sauvegarde invalide ou trop volumineuse (10 000 lignes maximum).")
-            rid = str(item.get("id") or uuid.uuid4().hex[:12]).strip()
-            if not rid or len(rid) > 64 or any(ord(ch) < 32 for ch in rid) or (col, rid) in seen:
-                raise ApiError("Identifiant de ligne invalide ou dupliqué dans la sauvegarde.")
-            seen.add((col, rid))
-            clean_data = clean(col, item)
-            if col == "partenaires":
-                partner_ids.add(rid)
-            elif col == "transactions":
-                transaction_items.append(clean_data)
-            rows.append((col, rid, db.js(clean_data), g.user["username"]))
-    # Les transactions doivent toujours référencer un partenaire restauré.
-    for transaction in transaction_items:
-        if transaction.get("partenaire") not in partner_ids:
-            raise ApiError("Sauvegarde incohérente : une transaction référence un partenaire absent.")
+    for col in cols:
+        for item in d[col]:
+            if not isinstance(item, dict):
+                raise ApiError("Fichier de sauvegarde non valide")
+            rows.append((col, str(item.get("id") or uuid.uuid4().hex[:12])[:64], clean(col, item)))
+    if len(rows) > 50000:
+        raise ApiError("Sauvegarde trop volumineuse")
+    # copie de sécurité automatique : la restauration peut être annulée depuis la page Sauvegarde
+    snap = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"), "by": g.user["username"],
+            "data": {c: [{"id": rid, **dd} for cc, rid, dd in store.records() if cc == c] for c in FIELDS}}
+    (store.update if store.get("config", "snapshot") else store.add)("config", "snapshot", snap, g.user["username"])
+    store.replace_all(rows, g.user["username"], cols)
+    audit("Restauration de sauvegarde", "", f"{len(rows)} ligne(s) · {', '.join(cols)}")
+    return jsonify(ok=True, lignes=len(rows), collections=cols)
 
-    def op(q):
-        q("DELETE FROM records WHERE collection <> 'config'")
-        q.many("INSERT INTO records (collection, id, data, updated_by) VALUES (?,?,?,?) "
-               "ON CONFLICT (collection, id) DO UPDATE SET data=EXCLUDED.data", rows)
-        log(q, "restore", "*", "", None, {"lignes": len(rows)})
-    db.atomic(op, lock=True)
+
+@app.post("/api/restore/undo")
+@need("president")
+def undo_restore():
+    snap = store.get("config", "snapshot")
+    if not snap:
+        raise ApiError("Aucune restauration à annuler.", 404)
+    rows = [(c, str(i.get("id") or uuid.uuid4().hex[:12])[:64], clean(c, i)) for c in FIELDS for i in snap["data"].get(c, [])]
+    store.replace_all(rows, g.user["username"], list(FIELDS))
+    store.delete("config", "snapshot")
+    audit("Restauration annulée", "", f"{len(rows)} ligne(s) rétablie(s)")
     return jsonify(ok=True, lignes=len(rows))
 
 
-# ------------------------------------------------------------------ documents & archives
-def sniff_ok(ext, data):
-    """Vérifie que le contenu correspond à l'extension (un .exe renommé en .pdf est refusé)."""
-    head = data[:16]
-    if ext == "pdf":
-        return b"%PDF" in data[:1024]
-    if ext in ("docx", "xlsx", "pptx", "odt", "ods", "odp", "zip"):
-        return head[:4] == b"PK\x03\x04"
-    if ext in ("doc", "xls", "ppt"):
-        return head[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" or head[:4] == b"PK\x03\x04"
-    if ext == "png":
-        return head[:8] == b"\x89PNG\r\n\x1a\n"
-    if ext in ("jpg", "jpeg"):
-        return head[:3] == b"\xff\xd8\xff"
-    if ext == "webp":
-        return head[:4] == b"RIFF" and data[8:12] == b"WEBP"
-    return b"\x00" not in data[:4096]  # txt, csv
+# ================================================================== utilisateurs (administrateur)
+# ================================================================== documents & archives
+def current_mandat():
+    return (store.get("config", "mandat") or {}).get("v") or f"Bureau {datetime.now().year}"
+
+
+# ================================================================== logo personnalisable (président)
+LOGO_MAX = 1024 * 1024  # 1 Mo
+
+
+def sniff_image(b):
+    """Type d'image d'après les premiers octets (on ne fait pas confiance au nom du fichier)."""
+    if b.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if b.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def logo_version():
+    return (store.get("config", "logo") or {}).get("v", "")
+
+
+@app.get("/api/logo")
+def get_logo():
+    rec = store.get("config", "logo")
+    if not rec:
+        r = send_from_directory("static", "logo.jpg")
+        r.headers["Cache-Control"] = "no-cache"
+        return r
+    r = Response(base64.b64decode(rec["b64"]), mimetype=rec["mime"])
+    r.headers["Cache-Control"] = "no-cache"
+    r.set_etag(rec["v"])
+    return r.make_conditional(request)
+
+
+@app.put("/api/logo")
+@need("president")
+def set_logo():
+    f = request.files.get("file")
+    if not f:
+        raise ApiError("Aucun fichier reçu.")
+    raw = f.read(LOGO_MAX + 1)
+    if len(raw) > LOGO_MAX:
+        raise ApiError("Logo trop lourd : 1 Mo maximum.")
+    mime = sniff_image(raw)
+    if not mime:
+        raise ApiError("Format non pris en charge : utilisez une image PNG, JPG ou WebP.")
+    rec = {"mime": mime, "b64": base64.b64encode(raw).decode(), "v": secrets.token_hex(4)}
+    (store.update if store.get("config", "logo") else store.add)("config", "logo", rec, g.user["username"])
+    audit("Logo modifié", "", f.filename or "")
+    return jsonify(ok=True, v=rec["v"])
+
+
+@app.delete("/api/logo")
+@need("president")
+def reset_logo():
+    store.delete("config", "logo")
+    audit("Logo rétabli par défaut")
+    return jsonify(ok=True)
 
 
 @app.put("/api/mandat")
 @need("president")
 def set_mandat():
-    v = CTRL.sub("", str(body().get("mandat", ""))).strip()[:60]
+    v = str(body().get("mandat", "")).strip()[:60]
     if not v:
         raise ApiError("Mandat vide")
-
-    def op(q):
-        q("INSERT INTO records (collection, id, data, updated_by) VALUES ('config','mandat',?,?) "
-          "ON CONFLICT (collection, id) DO UPDATE SET data=EXCLUDED.data", db.js({"v": v}), g.user["username"])
-        log(q, "mandat_change", "config", "mandat", None, {"v": v})
-    db.atomic(op, lock=True)
+    (store.update if store.get("config", "mandat") else store.add)("config", "mandat", {"v": v}, g.user["username"])
+    audit("Mandat modifié", "", v)
     return jsonify(mandat=v)
+
+
+def content_ok(ext, data):
+    """Le contenu doit correspondre à l'extension (un HTML renommé en .pdf est refusé)."""
+    if ext == "pdf":
+        return b"%PDF-" in data[:1024]
+    if ext == "png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext in ("jpg", "jpeg"):
+        return data.startswith(b"\xff\xd8\xff")
+    if ext == "webp":
+        return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    if ext in ("docx", "xlsx", "pptx", "odt", "ods", "odp", "zip"):
+        return data[:4] in (b"PK\x03\x04", b"PK\x05\x06")
+    if ext in ("doc", "xls", "ppt"):
+        return data.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+    return b"\x00" not in data[:4096]  # txt, csv
 
 
 @app.post("/api/files")
 @need("contributeur")
 def upload():
-    f, m, ref = request.files.get("file"), request.form.get("module", ""), request.form.get("ref_id", "")[:64]
+    f, m = request.files.get("file"), request.form.get("module", "")
+    ref = request.form.get("ref_id", "")[:64]
     if m not in MODULES:
         raise ApiError("Module inconnu", 404)
     if not allowed(m, g.user["role"]):
         raise ApiError("Droits insuffisants", 403)
     if not f or not f.filename:
         raise ApiError("Aucun fichier")
-    name = CTRL.sub("", os.path.basename(f.filename.replace("\\", "/")))[:150]
-    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
-    if ext not in FILE_EXT:
+    name = os.path.basename(f.filename.replace("\\", "/"))[:150]
+    if "." not in name or name.rsplit(".", 1)[-1].lower() not in FILE_EXT:
         raise ApiError("Type non autorisé (PDF, Word, Excel, PowerPoint, images, CSV, TXT, ZIP).")
     data = f.read(MAX_UP + 1)
     if not data:
         raise ApiError("Fichier vide")
     if len(data) > MAX_UP:
         raise ApiError(f"Fichier trop volumineux (max {MAX_UP // 1048576} Mo).", 413)
-    if not sniff_ok(ext, data):
+    if not content_ok(name.rsplit(".", 1)[-1].lower(), data):
         raise ApiError("Le contenu du fichier ne correspond pas à son extension.")
-    fid, note, mandat = uuid.uuid4().hex[:16], CTRL.sub("", request.form.get("note", "")).strip()[:300], current_mandat()
-
-    def op(q):
-        if ref and m != "general" and not q("SELECT 1 FROM records WHERE collection=? AND id=?", m, ref):
-            raise ApiError("Élément introuvable", 404)
-        q("INSERT INTO files (id, module, ref_id, name, mime, size, mandat, note, uploaded_by, data) VALUES (?,?,?,?,?,?,?,?,?,?)",
-          fid, m, ref, name, mimetypes.guess_type(name)[0] or "application/octet-stream", len(data),
-          mandat, note, g.user["username"], data)
-        log(q, "file_upload", m, fid, None, {"nom": name, "taille": len(data), "élément": ref})
-    db.atomic(op, lock=True)
-    return jsonify(id=fid, name=name), 201
+    if store.files_total() + len(data) > FILES_QUOTA:
+        raise ApiError("Espace de stockage des documents plein : contactez l'administrateur.", 507)
+    if ref and m != "general" and store.get(m, ref) is None:
+        raise ApiError("Élément introuvable", 404)
+    meta = {"id": uuid.uuid4().hex[:16], "module": m, "ref_id": ref, "name": name, "size": len(data),
+            "mime": mimetypes.guess_type(name)[0] or "application/octet-stream",
+            "mandat": current_mandat(), "note": request.form.get("note", "")[:300], "by": g.user["username"]}
+    store.file_add(meta, data)
+    audit("Document ajouté", m, name)
+    return jsonify(id=meta["id"], name=name), 201
 
 
 @app.get("/api/files")
 @need("lecteur")
 def list_files():
-    sql, p = "SELECT id, module, ref_id, name, mime, size, mandat, note, uploaded_by, uploaded_at FROM files WHERE removed=0", []
-    for col, key in (("module", "module"), ("ref_id", "ref")):
-        if request.args.get(key) is not None:
-            sql += f" AND {col}=?"  # nom de colonne fixe ; la valeur passe par un paramètre
-            p.append(request.args[key])
-    rows = db.run(sql + " ORDER BY uploaded_at DESC", *p)
-    for r in rows:
-        r["uploaded_at"] = str(r["uploaded_at"])[:16]
-    return jsonify([r for r in rows if allowed(r["module"], g.user["role"])])
+    out = []
+    for r in store.files(request.args.get("module"), request.args.get("ref")):
+        if allowed(r["module"], g.user["role"]):
+            r["uploaded_at"] = str(r["uploaded_at"])[:16]
+            out.append(r)
+    return jsonify(out)
 
 
 @app.get("/api/files/<fid>")
 @need("lecteur")
 def download(fid):
-    rows = db.run("SELECT * FROM files WHERE id=? AND removed=0", fid)
-    if not rows or not allowed(rows[0]["module"], g.user["role"]):
+    f = store.file_get(fid)
+    if not f or f["removed"] or not allowed(f["module"], g.user["role"]):
         raise ApiError("Document introuvable", 404)
-    f = rows[0]
-    inline = request.args.get("inline") == "1" and f["name"].rsplit(".", 1)[-1].lower() in ("pdf", "png", "jpg", "jpeg", "webp")
+    ext = f["name"].rsplit(".", 1)[-1].lower()
+    inline = request.args.get("inline") == "1" and ext in ("pdf", "png", "jpg", "jpeg", "webp")
     r = Response(bytes(f["data"]), mimetype=f["mime"] or "application/octet-stream")
     r.headers["Content-Disposition"] = ("inline" if inline else "attachment") + "; filename*=UTF-8''" + quote(f["name"])
     r.headers["Content-Security-Policy"] = "sandbox"
@@ -526,53 +1012,16 @@ def download(fid):
 @app.delete("/api/files/<fid>")
 @need("president")
 def remove_file(fid):
-    def op(q):  # suppression « douce » : le fichier reste en base
-        r = q("SELECT module, name FROM files WHERE id=? AND removed=0", fid)
-        if r:
-            q("UPDATE files SET removed=1, removed_by=? WHERE id=?", g.user["username"], fid)
-            log(q, "file_remove", r[0]["module"], fid, {"nom": r[0]["name"]}, None)
-    db.atomic(op, lock=True)
+    f = store.file_get(fid)
+    store.file_remove(fid, g.user["username"])  # suppression « douce » : le fichier reste en base
+    audit("Document supprimé", f["module"] if f else "", f["name"] if f else fid)
     return jsonify(ok=True)
 
 
-@app.get("/api/backup/files")
-@need("president")
-def backup_files():
-    """Sauvegarde des documents (ZIP), indépendante de celle des données."""
-    rows = db.run("SELECT id, module, ref_id, name, mandat, uploaded_by, uploaded_at, data FROM files WHERE removed=0")
-    tmp = tempfile.TemporaryFile()
-    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
-        index = []
-        for r in rows:
-            z.writestr(f"{r['module']}/{r['id']}_{r['name']}", bytes(r.pop("data")))
-            r["uploaded_at"] = str(r["uploaded_at"])
-            index.append(r)
-        z.writestr("index.json", json.dumps(index, ensure_ascii=False, indent=1))
-    tmp.seek(0)
-    db.atomic(lambda q: log(q, "backup_files", "files", "", None, {"fichiers": len(rows)}), lock=True)
-    return send_file(tmp, mimetype="application/zip", as_attachment=True,
-                     download_name=f"documents-adepharm-{datetime.now():%Y-%m-%d}.zip")
-
-
-# ------------------------------------------------------------------ journal d'audit (lecture seule, administrateur)
-@app.get("/api/audit")
-@need("president")
-def audit_list():
-    n = min(max(request.args.get("limit", 200, type=int), 1), 500)
-    return jsonify(db.run("SELECT id, at, actor, action, module, record_id, old_json, new_json, ip FROM audit ORDER BY id DESC LIMIT ?", n))
-
-
-@app.get("/api/audit/verify")
-@need("president")
-def audit_verify():
-    return jsonify(db.verify_audit())
-
-
-# ------------------------------------------------------------------ utilisateurs (administrateur)
 @app.get("/api/users")
 @need("president")
 def list_users():
-    return jsonify(users=db.run("SELECT username, role FROM users ORDER BY username"))
+    return jsonify(users=store.users())
 
 
 @app.post("/api/users")
@@ -584,14 +1033,11 @@ def create_user():
         raise ApiError("Identifiant : 3 à 32 caractères (lettres minuscules, chiffres, . _ -).")
     if role not in RANK:
         raise ApiError("Rôle invalide")
-    check_pw(d.get("password"))
-
-    def op(q):
-        if q("SELECT 1 FROM users WHERE username=?", name):
-            raise ApiError("Cet identifiant existe déjà.", 409)
-        q("INSERT INTO users (username, password_hash, role) VALUES (?,?,?)", name, generate_password_hash(d["password"]), role)
-        log(q, "user_create", "users", name, None, {"rôle": role})
-    db.atomic(op, lock=True)
+    check_pw(d.get("password"), name)
+    display = str(d.get("display_name", "")).strip()[:60]
+    if not store.add_user(name, generate_password_hash(d["password"]), role, display):
+        raise ApiError("Cet identifiant existe déjà.", 409)
+    audit("Compte créé", name, f"rôle : {role}" + (f" · nom affiché : {display}" if display else ""))
     return jsonify(ok=True), 201
 
 
@@ -599,14 +1045,19 @@ def create_user():
 @need("president")
 def edit_user(name):
     d = body()
-    check_pw(d.get("password"))
-
-    def op(q):
-        if not q("SELECT 1 FROM users WHERE username=?", name):
+    if "display_name" not in d and "password" not in d:
+        raise ApiError("Rien à modifier")
+    if "display_name" in d:
+        dn = str(d["display_name"] or "").strip()[:60]
+        if not store.set_display(name, dn):
             raise ApiError("Utilisateur introuvable", 404)
-        q("UPDATE users SET password_hash=? WHERE username=?", generate_password_hash(d["password"]), name)
-        log(q, "user_password_reset", "users", name)
-    db.atomic(op, lock=True)
+        audit("Nom affiché modifié", name, dn or "(aucun)")
+    if "password" in d:
+        check_pw(d.get("password"), name)
+        if not store.set_password(name, generate_password_hash(d["password"])):
+            raise ApiError("Utilisateur introuvable", 404)
+        store.sessions_revoke(name)  # déconnecte le compte partout
+        audit("Mot de passe réinitialisé", name)
     return jsonify(ok=True)
 
 
@@ -615,29 +1066,48 @@ def edit_user(name):
 def delete_user(name):
     if name == g.user["username"]:
         raise ApiError("Vous ne pouvez pas supprimer votre propre compte.")
-
-    def op(q):
-        r = q("SELECT role FROM users WHERE username=?", name)
-        if r:
-            q("DELETE FROM users WHERE username=?", name)
-            log(q, "user_delete", "users", name, {"rôle": r[0]["role"]}, None)
-    db.atomic(op, lock=True)
+    store.del_user(name)
+    store.sessions_revoke(name)
+    audit("Compte supprimé", name)
     return jsonify(ok=True)
 
 
-# ------------------------------------------------------------------ pages publiques
+# ================================================================== journal d'audit (administrateur uniquement)
+@app.get("/api/audit")
+@need("president")
+def list_audit():
+    rows = store.audit_list()
+    for r in rows:
+        r["at"] = str(r["at"])[:19]
+    return jsonify(rows)
+
+
+@app.delete("/api/audit/<int:aid>")
+@need("president")
+def delete_audit(aid):
+    if not store.audit_delete(aid):
+        raise ApiError("Entrée introuvable", 404)
+    return jsonify(ok=True)
+
+
+@app.delete("/api/audit")
+@need("president")
+def clear_audit():
+    return jsonify(ok=True, supprimees=store.audit_clear())
+
+
+# ================================================================== pages
 @app.get("/api/public/projets")
 def public_projets():
     """Projets publiés par l'administrateur : visibles sans connexion, champs non sensibles uniquement."""
     out = []
-    for r in db.run("SELECT id, data FROM records WHERE collection='projets' ORDER BY seq"):
-        d = db.unjs(r["data"])
-        if d.get("publie") == "Oui" and d.get("statut") != "Annulée":
-            out.append({"id": r["id"], **{k: d.get(k, "") for k in ("nom", "description", "lieu", "echeance", "statut", "image")}})
+    for col, rid, d in store.records():
+        if col == "projets" and d.get("publie") == "Oui" and d.get("statut") != "Annulée":
+            out.append({"id": rid, **{k: d.get(k, "") for k in ("nom", "description", "lieu", "echeance", "statut", "image")}})
     out.sort(key=lambda p: p["echeance"] or "9999")
-    resp = jsonify(out)
-    resp.headers["Cache-Control"] = "public, max-age=60"
-    return resp
+    r = jsonify(out)
+    r.headers["Cache-Control"] = "public, max-age=60"
+    return r
 
 
 @app.get("/projets")
@@ -647,14 +1117,8 @@ def public_page():
 
 @app.get("/health")
 def health():
-    # Endpoint de disponibilité pour Render : aucune information interne n'est exposée.
-    db.run("SELECT 1")
-    return jsonify(status="ok", database="reachable"), 200
-
-
-@app.get("/")
-def index():
-    return send_from_directory("static", "index.html")
+    store.ping()
+    return "ok"
 
 
 @app.get("/sw.js")
@@ -669,24 +1133,45 @@ def manifest():
     return send_from_directory("static", "manifest.webmanifest", mimetype="application/manifest+json")
 
 
-# ------------------------------------------------------------------ démarrage
-ADMIN_NAME = os.environ.get("ADMIN_USERNAME", "admin").strip().lower()
-ADMIN_PW = os.environ.get("ADMIN_PASSWORD") or ("LocalDevOnly-ChangeMe-2026" if LOCAL else None)
+@app.get("/")
+def index():
+    if not os.path.exists(os.path.join(BASE, "static", "index.html")):
+        return ("Interface non construite : lancez « npm install && npm run build » dans le dossier frontend, "
+                "puis copiez frontend/dist vers static (le Dockerfile le fait automatiquement).", 503)
+    return send_from_directory("static", "index.html")
 
 
-def bootstrap(q):  # premier compte administrateur (uniquement si aucun utilisateur n'existe)
-    if not q("SELECT 1 FROM users LIMIT 1"):
-        if PRODUCTION and not ADMIN_PW:
-            raise RuntimeError("Base vide : définissez ADMIN_PASSWORD pour créer le premier administrateur.")
-        if not USER_RE.match(ADMIN_NAME):
-            raise RuntimeError("ADMIN_USERNAME invalide.")
-        check_pw(ADMIN_PW)
-        q("INSERT INTO users (username, password_hash, role) VALUES (?,?,'president')", ADMIN_NAME, generate_password_hash(ADMIN_PW))
-        db.audit(q, "système", "bootstrap_admin", "users", ADMIN_NAME)
+@lru_cache(maxsize=1)
+def csp():
+    """Politique de sécurité : scripts de l'application uniquement (les petits scripts intégrés sont autorisés par empreinte)."""
+    hashes = set()
+    for fn in ("index.html", "public.html"):
+        try:
+            with open(os.path.join(BASE, "static", fn), encoding="utf-8") as f:
+                html = f.read()
+        except OSError:
+            continue
+        for m in re.finditer(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", html, re.S):
+            hashes.add("'sha256-" + base64.b64encode(hashlib.sha256(m.group(1).encode()).digest()).decode() + "'")
+    return ("default-src 'self'; script-src 'self' " + " ".join(sorted(hashes)) +
+            "; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com"
+            "; img-src 'self' data: blob: https:; connect-src 'self'; object-src 'none'; base-uri 'self'"
+            "; form-action 'self'; frame-ancestors 'none'")
 
 
-db.migrate()
-db.atomic(bootstrap, lock=True)
+@app.after_request
+def headers(r):
+    r.headers["X-Content-Type-Options"] = "nosniff"
+    r.headers["X-Frame-Options"] = "DENY"
+    r.headers["Referrer-Policy"] = "no-referrer"
+    r.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()"
+    r.headers.setdefault("Content-Security-Policy", csp())  # les téléchargements gardent leur « sandbox »
+    if request.is_secure:
+        r.headers["Strict-Transport-Security"] = "max-age=15552000"
+    if (request.path.startswith("/api/") or request.path == "/") and "Cache-Control" not in r.headers:
+        r.headers["Cache-Control"] = "no-store"
+    return r
+
 
 if __name__ == "__main__":
     app.run(port=int(os.environ.get("PORT", "8000")))

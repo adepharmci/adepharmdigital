@@ -1,0 +1,86 @@
+import { useCallback, useEffect, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import { api, setAuthLost } from './lib/api';
+import { hidden } from './lib/config';
+import { DataProvider, useData } from './lib/data';
+import { Sidebar, Topbar } from './components/Layout';
+import { PAGES } from './components/icons';
+import { ToastProvider } from './components/ui';
+import Login from './pages/Login';
+import Dashboard from './pages/Dashboard';
+import Sheet from './pages/Sheet';
+import PartnerDetail from './pages/PartnerDetail';
+import Library from './pages/Library';
+import Archives from './pages/Archives';
+import Backup from './pages/Backup';
+import Users from './pages/Users';
+import Audit from './pages/Audit';
+import Settings from './pages/Settings';
+
+function Page({ view, me, go }) {
+  const { tab, pid, q, add } = view;
+  if (tab === 'dash') return <Dashboard me={me} go={go} />;
+  if (tab === 'partenaires' && pid) return <PartnerDetail pid={pid} me={me} go={go} />;
+  if (tab === 'ressources') return <Library me={me} openAdd={add} />;
+  if (tab === 'arc') return <Archives me={me} />;
+  if (tab === 'sav') return <Backup me={me} />;
+  if (tab === 'usr' && me.role === 'president') return <Users me={me} />;
+  if (tab === 'aud' && me.role === 'president') return <Audit />;
+  if (tab === 'set' && me.role === 'president') return <Settings />;
+  if (PAGES[tab] && !hidden(tab, me.role) && ['membres', 'finances', 'activites', 'partenaires', 'projets', 'courriers', 'reunions'].includes(tab)) {
+    return <Sheet tab={tab} me={me} go={go} initialQ={q || ''} openAdd={!!add} />;
+  }
+  return <Dashboard me={me} go={go} />;
+}
+
+function Shell({ me, onLogout }) {
+  const { loaded, error } = useData();
+  const [view, setView] = useState({ tab: 'dash', pid: null, q: '', add: false, n: 0 });
+  const [menu, setMenu] = useState(false);
+  const go = useCallback((tab, o = {}) => {
+    setView((v) => ({ tab, pid: o.pid || null, q: o.q || '', add: !!o.add, n: v.n + 1 }));
+    window.scrollTo({ top: 0 });
+  }, []);
+  const activeTab = view.tab;
+  return (
+    <div className="min-h-screen lg:pl-64">
+      <Sidebar me={me} tab={activeTab} go={go} open={menu} onClose={() => setMenu(false)} />
+      <Topbar me={me} go={go} onMenu={() => setMenu(true)} onLogout={onLogout} />
+      <main className="mx-auto max-w-[1500px] px-4 pt-2 pb-12 sm:px-6 lg:px-8">
+        {!loaded ? (
+          <div className="grid place-items-center py-32"><div className="size-10 animate-spin rounded-full border-4 border-brand-500/20 border-t-brand-500" /></div>
+        ) : (
+          <>
+            {error && <div className="mb-4 rounded-2xl border border-red-200 bg-red-50 p-4 text-sm font-medium text-red-700 dark:border-red-900 dark:bg-red-950 dark:text-red-300">Impossible de charger les données : {error}</div>}
+            <AnimatePresence mode="wait">
+              <motion.div key={view.n} initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.18 }}>
+                <Page view={view} me={me} go={go} />
+              </motion.div>
+            </AnimatePresence>
+          </>
+        )}
+      </main>
+    </div>
+  );
+}
+
+export default function App() {
+  const [me, setMe] = useState(undefined); // undefined = vérification, null = déconnecté
+  useEffect(() => {
+    setAuthLost(() => setMe(null));
+    api('GET', '/api/me').then(setMe).catch(() => setMe(null));
+  }, []);
+  const logout = () => api('POST', '/api/logout').catch(() => {}).finally(() => setMe(null));
+
+  return (
+    <ToastProvider>
+      {me === undefined ? (
+        <div className="grid min-h-screen place-items-center"><div className="size-10 animate-spin rounded-full border-4 border-brand-500/20 border-t-brand-500" /></div>
+      ) : !me ? (
+        <Login onLogin={setMe} />
+      ) : (
+        <DataProvider key={me.username}><Shell me={me} onLogout={logout} /></DataProvider>
+      )}
+    </ToastProvider>
+  );
+}
