@@ -45,7 +45,7 @@ export function ToastProvider({ children }) {
 }
 
 // ---------- Fenêtre modale ----------
-export function Modal({ open, onClose, title, icon: Icon, wide, children }) {
+export function Modal({ open, onClose, title, icon: Icon, wide, huge, children }) {
   useEffect(() => {
     if (!open) return undefined;
     const h = (e) => e.key === 'Escape' && onClose();
@@ -59,7 +59,7 @@ export function Modal({ open, onClose, title, icon: Icon, wide, children }) {
           initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
           onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
           <motion.div role="dialog" aria-modal="true" aria-label={title}
-            className={cx('scroll-thin max-h-[92vh] w-full overflow-y-auto rounded-t-3xl border border-slate-200/70 bg-white shadow-2xl sm:rounded-3xl dark:border-night-700 dark:bg-night-800', wide ? 'sm:max-w-3xl' : 'sm:max-w-xl')}
+            className={cx('scroll-thin max-h-[92vh] w-full overflow-y-auto rounded-t-3xl border border-slate-200/70 bg-white shadow-2xl sm:rounded-3xl dark:border-night-700 dark:bg-night-800', huge ? 'sm:max-w-6xl' : wide ? 'sm:max-w-3xl' : 'sm:max-w-xl')}
             initial={{ y: 40, opacity: 0, scale: 0.98 }} animate={{ y: 0, opacity: 1, scale: 1 }} exit={{ y: 30, opacity: 0 }}
             transition={{ type: 'spring', damping: 28, stiffness: 320 }}>
             <div className="sticky top-0 z-10 flex items-center gap-3 border-b border-slate-100 bg-white/95 px-6 py-4 backdrop-blur dark:border-night-700 dark:bg-night-800/95">
@@ -138,6 +138,7 @@ const BADGE = {
   amber: 'bg-amber-50 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300',
   red: 'bg-red-50 text-red-700 dark:bg-red-500/15 dark:text-red-300',
   gray: 'bg-slate-100 text-slate-600 dark:bg-night-700 dark:text-slate-300',
+  purple: 'bg-violet-50 text-violet-700 dark:bg-violet-500/15 dark:text-violet-300',
 };
 export const Badge = ({ value, t }) => (value ? <span className={cx('badge', BADGE[t || tone(value)])}>{value}</span> : null);
 

@@ -83,12 +83,17 @@ export default function Governance({ me }) {
       </Card>
 
       <div className="grid gap-6 xl:grid-cols-2">
-        <Card icon={ShieldCheck} title="Règles de validation présidentielle" delay={0.05}>
+        <Card icon={ShieldCheck} title="Règles de validation et tarifs" delay={0.05}>
           <form onSubmit={saveRules} className="space-y-4">
             <div className="grid gap-4 sm:grid-cols-3">
               <Field label="Seuil des dépenses (FCFA)"><input type="number" min="0" className="input" value={st.seuil} onChange={(e) => flag('seuil')(e.target.value)} /></Field>
               <Field label="Alerte dès (% du seuil)"><input type="number" min="0" max="100" className="input" value={st.alert_pct} onChange={(e) => flag('alert_pct')(e.target.value)} /></Field>
               <Field label="Délégation max (jours)"><input type="number" min="1" max="90" className="input" value={st.delegation_max_days} onChange={(e) => flag('delegation_max_days')(e.target.value)} /></Field>
+            </div>
+            <div className="grid gap-4 sm:grid-cols-3">
+              <Field label="Frais d’adhésion (FCFA)"><input type="number" min="0" className="input" value={st.adhesion_fee} onChange={(e) => flag('adhesion_fee')(e.target.value)} /></Field>
+              <Field label="Cotisation annuelle (FCFA)"><input type="number" min="0" className="input" value={st.cotisation_fee} onChange={(e) => flag('cotisation_fee')(e.target.value)} /></Field>
+              <Field label="Contact sur les reçus"><input className="input" placeholder="Adresse · téléphone" value={st.org_contact} onChange={(e) => flag('org_contact')(e.target.value)} /></Field>
             </div>
             <p className="text-xs text-slate-500">Les dépenses jusqu’à {fmt(st.seuil)} FCFA restent sous la responsabilité du trésorier. Au-delà, elles attendent votre validation.</p>
             <div className="grid gap-3">

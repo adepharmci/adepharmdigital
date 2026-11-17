@@ -35,7 +35,7 @@ export default function Backup({ me }) {
       if (!found.length) { toast('Fichier de sauvegarde non valide.', 'err'); return; }
       const detail = found.map((c) => `• ${c} : ${o[c].length}`).join('\n');
       if (!confirm(`Remplacer ces données par celles du fichier ?\n\n${detail}\n\nLes autres modules ne sont pas touchés. Une copie de sécurité est conservée : vous pourrez annuler.`)) return;
-      try { const res = await api('POST', '/api/restore', o); await reload(); toast(`Sauvegarde restaurée (${res.lignes} lignes). Vous pouvez l’annuler ci-dessous.` + (res.ignorees?.length ? ' La trésorerie n’a pas été modifiée : elle relève du trésorier.' : '')); }
+      try { const res = await api('POST', '/api/restore', o); await reload(); toast(`Sauvegarde restaurée (${res.lignes} lignes). Vous pouvez l’annuler ci-dessous.` + (res.ignorees?.length ? ' Les finances et les membres (cotisations) n’ont pas été modifiés : ils relèvent de la trésorerie.' : '')); }
       catch (x) { toast('Échec : ' + x.message, 'err'); }
     };
     r.readAsText(file);

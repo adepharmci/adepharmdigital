@@ -98,3 +98,14 @@
 .dark .sticky-act { background: #111c36; box-shadow: -10px 0 14px -10px rgba(0, 0, 0, .6); }
 .tr:hover .sticky-act { background: #f3f8ff; }
 .dark .tr:hover .sticky-act { background: #17233f; }
+
+/* Impression des reçus : seul le reçu est imprimé (A5 paysage) */
+.print-only { display: none; }
+@media print {
+  #root { display: none !important; }
+  .print-only { display: block !important; }
+  .print-page { break-after: page; page-break-after: always; }
+  .print-page:last-child { break-after: auto; page-break-after: auto; }
+  html, body { background: #fff !important; }
+  @page { size: A5 landscape; margin: 6mm; }
+}

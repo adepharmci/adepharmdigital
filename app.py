@@ -36,7 +36,7 @@ LOCAL = not DATABASE_URL
 # Champs autorisés par collection (même structure que l'interface)
 FIELDS = {
     "membres": {"nom": "t", "prenoms": "t", "promotion": "t", "telephone": "t",
-                "fonction": "t", "statut": "t", "attendu": "n", "paye": "n"},
+                "fonction": "t", "statut": "t", "attendu": "n", "paye": "n", "date_adhesion": "t", "exercice": "t"},
     "finances": {"date": "t", "type": "t", "categorie": "t", "montant": "n",
                  "libelle": "t", "mode": "t"},
     "activites": {"nom": "t", "date": "t", "lieu": "t", "statut": "t", "presents": "n"},
@@ -61,7 +61,7 @@ MAX_UP = 8 * 1024 * 1024
 FILES_QUOTA = int(os.environ.get("FILES_QUOTA_MB", "400")) * 1024 * 1024  # espace total des documents
 LOGIN_WINDOW, LOGIN_MAX_USER_IP, LOGIN_MAX_IP = 15 * 60, 5, 30  # anti force brute
 SESSION_ABS, SESSION_IDLE = 12 * 3600, 2 * 3600
-DATE_FIELDS = {"finances": "date", "activites": "date", "courriers": "date", "reunions": "date",
+DATE_FIELDS = {"membres": "date_adhesion", "finances": "date", "activites": "date", "courriers": "date", "reunions": "date",
                "transactions": "date", "projets": "echeance"}
 # Valeurs autorisées (identiques à la liste de l'interface). Le 2e élément : la valeur vide est-elle acceptée ?
 ENUMS = {
@@ -107,6 +107,24 @@ GOV_DDL = [
     """CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, username TEXT NOT NULL, kind TEXT NOT NULL, title TEXT,
        body TEXT, ref_type TEXT, ref_id TEXT, created_at {BIG}, read_at {BIG})""",
     "CREATE INDEX IF NOT EXISTS notif_user_idx ON notifications (username, created_at)",
+    """CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, number TEXT NOT NULL UNIQUE, request_id TEXT UNIQUE, kind TEXT NOT NULL,
+       member_id TEXT, payer TEXT NOT NULL, phone TEXT, amount {NUM} NOT NULL, mode TEXT, period TEXT, label TEXT, pay_date TEXT,
+       issued_by TEXT, issued_at {BIG}, status TEXT NOT NULL, cancelled_by TEXT, cancelled_at {BIG}, cancel_reason TEXT,
+       finance_id TEXT, due_after {NUM}, notes TEXT)""",
+    "CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value {BIG} NOT NULL)",
+    """CREATE TABLE IF NOT EXISTS partner_photos (partner_id TEXT PRIMARY KEY, mime TEXT NOT NULL, b64 TEXT NOT NULL, v TEXT NOT NULL,
+       updated_by TEXT, updated_at {BIG})""",
+    """CREATE TABLE IF NOT EXISTS solicitations (id TEXT PRIMARY KEY, partner_id TEXT NOT NULL, sent_date TEXT, motif TEXT,
+       amount_requested {NUM} DEFAULT 0, amount_promised {NUM} DEFAULT 0, status TEXT NOT NULL, response_date TEXT, response_note TEXT,
+       created_by TEXT, created_at {BIG}, updated_by TEXT, updated_at {BIG})""",
+    "CREATE INDEX IF NOT EXISTS sol_partner_idx ON solicitations (partner_id)",
+    """CREATE TABLE IF NOT EXISTS contributions (id TEXT PRIMARY KEY, number TEXT NOT NULL UNIQUE, request_id TEXT UNIQUE, partner_id TEXT NOT NULL,
+       solicitation_id TEXT, amount {NUM} NOT NULL, received_date TEXT, motif TEXT, mode TEXT, notes TEXT, status TEXT NOT NULL, finance_id TEXT,
+       recorded_by TEXT, recorded_at {BIG}, cancelled_by TEXT, cancelled_at {BIG}, cancel_reason TEXT, replaces TEXT)""",
+    "CREATE INDEX IF NOT EXISTS ctb_partner_idx ON contributions (partner_id)",
+    """CREATE TABLE IF NOT EXISTS sol_events (id TEXT PRIMARY KEY, solicitation_id TEXT, partner_id TEXT NOT NULL, at {BIG}, by_user TEXT,
+       kind TEXT, detail TEXT, amount {NUM})""",
+    "CREATE INDEX IF NOT EXISTS evt_partner_idx ON sol_events (partner_id)",
     """CREATE TABLE IF NOT EXISTS vault (id TEXT PRIMARY KEY, platform TEXT NOT NULL, label TEXT NOT NULL, login TEXT, url TEXT,
        recovery TEXT, secret_enc TEXT NOT NULL, notes_enc TEXT, created_by TEXT, created_at {BIG}, updated_by TEXT, updated_at {BIG})""",
     """CREATE TABLE IF NOT EXISTS delegations (id TEXT PRIMARY KEY, delegate TEXT NOT NULL, starts_at {BIG}, ends_at {BIG},
@@ -229,6 +247,66 @@ class GovMixin:
             self._notify(c, users, "validation_demande", title, body, "validation", vid, now)
             return True
 
+    def _apply_ops(self, c, ops, by):
+        """Écritures sur les données (création / modification / suppression), dans la transaction en cours."""
+        q = self.Q
+        for op in ops:
+            if op[0] == "create":
+                c.execute(q("INSERT INTO records (collection,id,data,updated_by) VALUES (?,?,?,?)"), (op[1], op[2], self.jv(op[3]), by))
+            elif op[0] == "update":
+                if c.execute(q("UPDATE records SET data=?, updated_by=?, updated_at=CURRENT_TIMESTAMP WHERE collection=? AND id=?"),
+                             (self.jv(op[3]), by, op[1], op[2])).rowcount != 1:
+                    raise LookupError(op[2])
+            elif op[0] == "delete":
+                if c.execute(q("DELETE FROM records WHERE collection=? AND id=?"), (op[1], op[2])).rowcount != 1:
+                    raise LookupError(op[2])
+
+    # --- reçus de paiement (numérotation continue, non modifiables ; seule l'annulation motivée est possible)
+    def _next_number(self, c, year, prefix="receipt"):
+        q, name = self.Q, f"{prefix}:{year}"
+        c.execute(q("INSERT INTO counters (name,value) VALUES (?,0) ON CONFLICT (name) DO NOTHING"), (name,))
+        c.execute(q("UPDATE counters SET value=value+1 WHERE name=?"), (name,))
+        return c.execute(q("SELECT value FROM counters WHERE name=?"), (name,)).fetchone()["value"]
+
+    def receipt_issue(self, specs, by, now):
+        """Émet un ou plusieurs reçus avec leurs écritures (membre, recette) : tout ou rien."""
+        out, q = [], self.Q
+        with self._tx() as c:
+            for sp in specs:
+                if sp.get("request_id"):  # double clic / renvoi : on rend le reçu déjà émis
+                    ex = c.execute(q("SELECT * FROM receipts WHERE request_id=?"), (sp["request_id"],)).fetchone()
+                    if ex:
+                        out.append(dict(ex))
+                        continue
+                year = datetime.fromtimestamp(now, timezone.utc).year
+                number = f"REC-{year}-{self._next_number(c, year):04d}"
+                c.execute(q("""INSERT INTO receipts (id,number,request_id,kind,member_id,payer,phone,amount,mode,period,label,pay_date,
+                               issued_by,issued_at,status,finance_id,due_after,notes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'valide',?,?,?)"""),
+                          (sp["id"], number, sp.get("request_id"), sp["kind"], sp.get("member_id"), sp["payer"], sp.get("phone", ""), sp["amount"],
+                           sp["mode"], sp.get("period", ""), sp["label"], sp["pay_date"], by, now, sp["finance_id"], sp.get("due_after"), sp.get("notes", "")))
+                self._apply_ops(c, sp["ops"](number), by)
+                out.append(dict(c.execute(q("SELECT * FROM receipts WHERE id=?"), (sp["id"],)).fetchone()))
+        return out
+
+    def receipt_by_request(self, rq):
+        return self._rows("SELECT * FROM receipts WHERE request_id=? OR request_id=? ORDER BY number", (rq, f"{rq}:c"))
+
+    def receipt_list(self, limit=500):
+        return self._rows("SELECT * FROM receipts ORDER BY issued_at DESC, number DESC LIMIT ?", (limit,))
+
+    def receipt_get(self, rid):
+        return self._one("SELECT * FROM receipts WHERE id=?", (rid,))
+
+    def receipt_cancel(self, rid, by, now, reason, ops, notes):
+        with self._tx() as c:
+            if c.execute(self.Q("UPDATE receipts SET status='annule', cancelled_by=?, cancelled_at=?, cancel_reason=? WHERE id=? AND status='valide'"),
+                         (by, now, reason, rid)).rowcount != 1:
+                return "done"
+            self._apply_ops(c, ops, by)
+            for users, kind, title, body in notes:
+                self._notify(c, users, kind, title, body, "receipt", rid, now)
+            return "ok"
+
     def val_decide(self, vid, status, by, now, reason, via, ops, target, notes):
         """Décision + exécution de l'opération + notifications : tout ou rien. Une demande ne se traite qu'une fois."""
         with self._tx() as c:
@@ -237,16 +315,7 @@ class GovMixin:
                                WHERE id=? AND status='en_attente'"""), (status, by, now, reason, via, vid)).rowcount
             if n != 1:
                 return "done"
-            for op in ops:
-                if op[0] == "create":
-                    c.execute(q("INSERT INTO records (collection,id,data,updated_by) VALUES (?,?,?,?)"), (op[1], op[2], self.jv(op[3]), by))
-                elif op[0] == "update":
-                    if c.execute(q("UPDATE records SET data=?, updated_by=?, updated_at=CURRENT_TIMESTAMP WHERE collection=? AND id=?"),
-                                 (self.jv(op[3]), by, op[1], op[2])).rowcount != 1:
-                        raise LookupError(op[2])
-                elif op[0] == "delete":
-                    if c.execute(q("DELETE FROM records WHERE collection=? AND id=?"), (op[1], op[2])).rowcount != 1:
-                        raise LookupError(op[2])
+            self._apply_ops(c, ops, by)
             if target:
                 c.execute(q("UPDATE validations SET target_id=? WHERE id=?"), (target, vid))
             for users, kind, title, body in notes:
@@ -278,6 +347,159 @@ class GovMixin:
     def vault_delete(self, vid):
         with self._tx() as c:
             return c.execute(self.Q("DELETE FROM vault WHERE id=?"), (vid,)).rowcount == 1
+
+    # --- partenaires : photos, sollicitations, contributions (liées aux finances), historique
+    def photo_get(self, pid):
+        return self._one("SELECT * FROM partner_photos WHERE partner_id=?", (pid,))
+
+    def photo_versions(self):
+        return {r["partner_id"]: r["v"] for r in self._rows("SELECT partner_id, v FROM partner_photos")}
+
+    def photo_put(self, pid, mime, b64, v, by, now):
+        with self._tx() as c:
+            c.execute(self.Q("DELETE FROM partner_photos WHERE partner_id=?"), (pid,))
+            c.execute(self.Q("INSERT INTO partner_photos (partner_id,mime,b64,v,updated_by,updated_at) VALUES (?,?,?,?,?,?)"), (pid, mime, b64, v, by, now))
+
+    def photo_delete(self, pid):
+        with self._tx() as c:
+            return c.execute(self.Q("DELETE FROM partner_photos WHERE partner_id=?"), (pid,)).rowcount == 1
+
+    def _event(self, c, sid, pid, by, now, kind, detail, amount=None):
+        c.execute(self.Q("INSERT INTO sol_events (id,solicitation_id,partner_id,at,by_user,kind,detail,amount) VALUES (?,?,?,?,?,?,?,?)"),
+                  (f"{time.time_ns():020d}{uuid.uuid4().hex[:4]}", sid, pid, now, by, kind, detail, amount))
+
+    def _sol_refresh(self, c, sid, by, now):
+        """Le statut « partiellement / entièrement payée » suit les contributions réellement encaissées."""
+        q = self.Q
+        s = c.execute(q("SELECT * FROM solicitations WHERE id=?"), (sid,)).fetchone()
+        if not s:
+            return
+        got = c.execute(q("SELECT COALESCE(SUM(amount),0) AS t FROM contributions WHERE solicitation_id=? AND status='valide'"), (sid,)).fetchone()["t"]
+        target = s["amount_promised"] or s["amount_requested"]
+        if got > 0:
+            new = "payee" if got >= target else "partielle"
+        elif s["status"] in ("partielle", "payee"):
+            new = "engagement" if s["amount_promised"] > 0 else "acceptee"
+        else:
+            new = s["status"]
+        if new != s["status"]:
+            c.execute(q("UPDATE solicitations SET status=?, updated_by=?, updated_at=? WHERE id=?"), (new, by, now, sid))
+            self._event(c, sid, s["partner_id"], by, now, "statut", f"{s['status']} → {new} (automatique, selon les paiements)")
+
+    SOL_SQL = ("SELECT s.*, COALESCE((SELECT SUM(c.amount) FROM contributions c WHERE c.solicitation_id=s.id AND c.status='valide'),0) AS collected "
+               "FROM solicitations s")
+
+    def sol_list(self, pid=None):
+        return self._rows(self.SOL_SQL + (" WHERE s.partner_id=?" if pid else "") + " ORDER BY s.sent_date DESC, s.created_at DESC", (pid,) if pid else ())
+
+    def sol_get(self, sid):
+        return self._one(self.SOL_SQL + " WHERE s.id=?", (sid,))
+
+    def sol_create(self, s, by, now):
+        with self._tx() as c:
+            c.execute(self.Q("""INSERT INTO solicitations (id,partner_id,sent_date,motif,amount_requested,amount_promised,status,response_date,response_note,
+                                created_by,created_at,updated_by,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"""),
+                      (s["id"], s["partner_id"], s["sent_date"], s["motif"], s["amount_requested"], s["amount_promised"], s["status"], s["response_date"],
+                       s["response_note"], by, now, by, now))
+            self._event(c, s["id"], s["partner_id"], by, now, "creation", f"Sollicitation envoyée le {s['sent_date']} : {s['motif']}", s["amount_requested"])
+            if s["amount_promised"] > 0:
+                self._event(c, s["id"], s["partner_id"], by, now, "promesse", f"Montant promis : {int(s['amount_promised'])}", s["amount_promised"])
+
+    def sol_apply(self, sid, new, events, by, now):
+        with self._tx() as c:
+            c.execute(self.Q("""UPDATE solicitations SET sent_date=?, motif=?, amount_requested=?, amount_promised=?, status=?, response_date=?, response_note=?,
+                                updated_by=?, updated_at=? WHERE id=?"""),
+                      (new["sent_date"], new["motif"], new["amount_requested"], new["amount_promised"], new["status"], new["response_date"],
+                       new["response_note"], by, now, sid))
+            for kind, detail, amount in events:
+                self._event(c, sid, new["partner_id"], by, now, kind, detail, amount)
+            self._sol_refresh(c, sid, by, now)
+
+    def sol_delete(self, sid):
+        with self._tx() as c:
+            c.execute(self.Q("DELETE FROM sol_events WHERE solicitation_id=?"), (sid,))
+            return c.execute(self.Q("DELETE FROM solicitations WHERE id=?"), (sid,)).rowcount == 1
+
+    def ctb_list(self, pid=None):
+        return self._rows("SELECT * FROM contributions" + (" WHERE partner_id=?" if pid else "") + " ORDER BY received_date DESC, number DESC", (pid,) if pid else ())
+
+    def ctb_get(self, cid):
+        return self._one("SELECT * FROM contributions WHERE id=?", (cid,))
+
+    def ctb_by_request(self, rq):
+        return self._one("SELECT * FROM contributions WHERE request_id=?", (rq,))
+
+    def ctb_count(self):
+        return self._one("SELECT COUNT(*) AS n FROM contributions")["n"]
+
+    def partner_has_ctb(self, pid):
+        return self._one("SELECT id FROM contributions WHERE partner_id=?", (pid,)) is not None
+
+    def partner_purge(self, pid):
+        with self._tx() as c:
+            for t in ("sol_events", "solicitations", "partner_photos"):
+                c.execute(self.Q(f"DELETE FROM {t} WHERE partner_id=?"), (pid,))
+
+    def events(self, pid, limit=400):
+        return self._rows("SELECT * FROM sol_events WHERE partner_id=? ORDER BY id DESC LIMIT ?", (pid, limit))
+
+    def _ctb_insert(self, c, sp, by, now):
+        q = self.Q
+        number = f"CTB-{datetime.fromtimestamp(now, timezone.utc).year}-{self._next_number(c, datetime.fromtimestamp(now, timezone.utc).year, 'ctb'):04d}"
+        c.execute(q("""INSERT INTO contributions (id,number,request_id,partner_id,solicitation_id,amount,received_date,motif,mode,notes,status,finance_id,
+                       recorded_by,recorded_at,replaces) VALUES (?,?,?,?,?,?,?,?,?,?,'valide',?,?,?,?)"""),
+                  (sp["id"], number, sp.get("request_id"), sp["partner_id"], sp.get("solicitation_id"), sp["amount"], sp["received_date"], sp["motif"],
+                   sp["mode"], sp.get("notes", ""), sp["finance_id"], by, now, sp.get("replaces")))
+        self._apply_ops(c, sp["ops"](number), by)
+        self._event(c, sp.get("solicitation_id"), sp["partner_id"], by, now, "paiement", sp["detail"](number), sp["amount"])
+        if sp.get("solicitation_id"):
+            self._sol_refresh(c, sp["solicitation_id"], by, now)
+        for users, kind, title, body in sp["notes_fn"](number):
+            self._notify(c, users, kind, title, body, "contribution", sp["id"], now)
+        return number
+
+    def _ctb_cancel_in(self, c, cid, by, now, reason, ops):
+        q = self.Q
+        row = c.execute(q("SELECT * FROM contributions WHERE id=? AND status='valide'"), (cid,)).fetchone()
+        if not row:
+            return None
+        c.execute(q("UPDATE contributions SET status='annule', cancelled_by=?, cancelled_at=?, cancel_reason=? WHERE id=?"), (by, now, reason, cid))
+        self._apply_ops(c, ops, by)
+        self._event(c, row["solicitation_id"], row["partner_id"], by, now, "annulation_paiement", f"Contribution {row['number']} annulée : {reason}", row["amount"])
+        return dict(row)
+
+    def ctb_record(self, sp, by, now):
+        with self._tx() as c:
+            if sp.get("request_id"):
+                ex = c.execute(self.Q("SELECT * FROM contributions WHERE request_id=?"), (sp["request_id"],)).fetchone()
+                if ex:
+                    return dict(ex)
+            self._ctb_insert(c, sp, by, now)
+            return dict(c.execute(self.Q("SELECT * FROM contributions WHERE id=?"), (sp["id"],)).fetchone())
+
+    def ctb_cancel(self, cid, by, now, reason, ops, notes):
+        with self._tx() as c:
+            row = self._ctb_cancel_in(c, cid, by, now, reason, ops)
+            if not row:
+                return "done"
+            if row["solicitation_id"]:
+                self._sol_refresh(c, row["solicitation_id"], by, now)
+            for users, kind, title, body in notes:
+                self._notify(c, users, kind, title, body, "contribution", cid, now)
+            return "ok"
+
+    def ctb_correct(self, old_id, sp, by, now, reason, cancel_ops, notes):
+        """Correction = annulation de l'ancienne contribution + nouvelle contribution, en une seule transaction (traçabilité complète)."""
+        with self._tx() as c:
+            old = self._ctb_cancel_in(c, old_id, by, now, f"Correction : {reason}", cancel_ops)
+            if not old:
+                return None
+            self._ctb_insert(c, {**sp, "replaces": old_id}, by, now)
+            if old["solicitation_id"] and old["solicitation_id"] != sp.get("solicitation_id"):
+                self._sol_refresh(c, old["solicitation_id"], by, now)
+            for users, kind, title, body in notes:
+                self._notify(c, users, kind, title, body, "contribution", sp["id"], now)
+            return dict(c.execute(self.Q("SELECT * FROM contributions WHERE id=?"), (sp["id"],)).fetchone())
 
     # --- délégations temporaires
     def deleg_create(self, d):
@@ -1007,7 +1229,8 @@ def check_col(col):
 
 
 GOV_DEFAULTS = {"seuil": 100000, "rule_depense": True, "rule_modif": True, "rule_annul": True, "rule_exception": True,
-                "proof_required": True, "alert_pct": 50, "delegation_max_days": 30}
+                "proof_required": True, "alert_pct": 50, "delegation_max_days": 30,
+                "adhesion_fee": 1500, "cotisation_fee": 5000, "org_contact": ""}
 KINDS = {"depense": "Dépense au-delà du seuil", "modification": "Modification d'une opération validée",
          "annulation": "Annulation d'une opération", "exceptionnelle": "Opération exceptionnelle"}
 
@@ -1025,6 +1248,12 @@ def fcfa(n):
 def finance_guard(action, data, old=None, rid=""):
     """Contrôle côté serveur : qui peut écrire dans la trésorerie, et quand la validation du président est obligatoire."""
     role = g.user["role"]
+    if action in ("update", "delete") and old and old.get("_contrib"):
+        raise ApiError(f"Cette recette est la contribution {old['_ctb']} d'un partenaire : gérez-la depuis le module Partenaires (annulation ou correction tracée).",
+                       409, {"locked_contribution": old["_ctb"]})
+    if action in ("update", "delete") and old and old.get("_recu"):
+        raise ApiError(f"Cette recette provient du reçu {old['_recu']} : annulez le reçu (menu « Reçus de paiement ») pour la corriger.",
+                       409, {"locked_receipt": old["_recu"]})
     if not can_write_finances(role):
         raise ApiError("La trésorerie est tenue par le trésorier. Le président la supervise : il consulte et valide, sans la modifier.", 403)
     if role != "tresorier":
@@ -1087,6 +1316,10 @@ def all_data():
 @need("contributeur")
 def create(col):
     check_col(col)
+    if col == "transactions":
+        raise ApiError("Les apports des partenaires s'enregistrent désormais comme contributions (Partenaires), liées automatiquement aux finances.", 403)
+    if col == "membres" and not can_write_finances(g.user["role"]):
+        raise ApiError("Seule la trésorerie enregistre une nouvelle adhésion : le trésorier encaisse les frais d'adhésion et émet le reçu.", 403)
     data, rid = clean(col, body(), strict=True), uuid.uuid4().hex[:12]
     if col == "transactions" and not data["partenaire"]:
         raise ApiError("Partenaire manquant")
@@ -1105,7 +1338,21 @@ def create(col):
 @need("contributeur")
 def update(col, rid):
     check_col(col)
-    data = clean(col, body(), strict=True)
+    if col == "transactions":
+        raise ApiError("Les apports des partenaires s'enregistrent désormais comme contributions (Partenaires), liées automatiquement aux finances.", 403)
+    raw = body()
+    data = clean(col, raw, strict=True)
+    if col == "partenaires" and "apport" not in raw:  # ancien champ « engagement prévu » : conservé s'il n'est pas renvoyé
+        data["apport"] = (store.get(col, rid) or {}).get("apport", 0)
+    if col == "membres":
+        old = store.get(col, rid)
+        if old is None:
+            raise ApiError("Ligne introuvable (supprimée par un autre utilisateur ?)", 404)
+        if not can_write_finances(g.user["role"]):  # cotisations, adhésion et exercice : propres à la trésorerie
+            for k, ty in (("attendu", "n"), ("paye", "n"), ("exercice", "t"), ("date_adhesion", "t")):
+                data[k] = old.get(k, 0 if ty == "n" else "")
+            if g.user["role"] != "president":  # le statut revient au président et à la trésorerie
+                data["statut"] = old.get("statut", "")
     if col == "transactions" and not data["partenaire"]:
         raise ApiError("Partenaire manquant")
     if col == "finances":
@@ -1139,10 +1386,13 @@ def delete(col, rid):
         finance_guard("delete", None, old, rid)
     elif g.user["role"] != "president":
         raise ApiError("Droits insuffisants", 403)
+    if col == "partenaires" and store.partner_has_ctb(rid):
+        raise ApiError("Ce partenaire a des contributions enregistrées (historique financier) : passez son statut à « Inactif » plutôt que de le supprimer.", 409)
     audit("Suppression", col, label(col, store.get(col, rid) or {}))
     store.delete(col, rid)
-    if col == "partenaires":  # supprime aussi les transactions du partenaire
+    if col == "partenaires":  # supprime aussi ses anciennes transactions, sollicitations et photo
         store.delete_partner_tx(rid)
+        store.partner_purge(rid)
     return jsonify(ok=True)
 
 
@@ -1150,7 +1400,9 @@ def delete(col, rid):
 @need("president")
 def restore():
     d = body()
-    skip = [] if can_write_finances("president") else ["finances"]  # la trésorerie relève du trésorier
+    skip = [] if can_write_finances("president") else ["finances", "membres"]  # trésorerie et cotisations : domaine du trésorier
+    if store.ctb_count():  # des contributions s'appuient sur les fiches partenaires
+        skip.append("partenaires")
     cols = [k for k in FIELDS if k in d and k not in skip]  # seules les collections présentes dans le fichier sont remplacées
     if not cols or not all(isinstance(d[k], list) for k in cols):
         raise ApiError("Fichier de sauvegarde non valide")
@@ -1177,7 +1429,7 @@ def undo_restore():
     snap = store.get("config", "snapshot")
     if not snap:
         raise ApiError("Aucune restauration à annuler.", 404)
-    cols = [c for c in FIELDS if c != "finances" or can_write_finances("president")]
+    cols = [c for c in FIELDS if (c not in ("finances", "membres") or can_write_finances("president")) and (c != "partenaires" or not store.ctb_count())]
     rows = [(c, str(i.get("id") or uuid.uuid4().hex[:12])[:64], clean(c, i)) for c in cols for i in snap["data"].get(c, [])]
     store.replace_all(rows, g.user["username"], cols)
     store.delete("config", "snapshot")
@@ -1245,6 +1497,10 @@ def build_request(kind, d):
     old = store.get("finances", target)
     if not old:
         raise ApiError("Opération introuvable.", 404)
+    if old.get("_contrib"):
+        raise ApiError(f"Cette recette est la contribution {old['_ctb']} d'un partenaire : seule son annulation ou sa correction (module Partenaires) est possible.", 409)
+    if old.get("_recu"):
+        raise ApiError(f"Cette recette provient du reçu {old['_recu']} : seule l'annulation du reçu permet de la corriger.", 409)
     if store.val_target_busy(target):
         raise ApiError("Une demande est déjà en cours pour cette opération.", 409)
     if kind == "modification":
@@ -1401,11 +1657,15 @@ def set_gov_settings():
     d, st = body(), gov()
     try:
         new = {"seuil": int(d.get("seuil", st["seuil"])), "alert_pct": int(d.get("alert_pct", st["alert_pct"])),
-               "delegation_max_days": int(d.get("delegation_max_days", st["delegation_max_days"]))}
+               "delegation_max_days": int(d.get("delegation_max_days", st["delegation_max_days"])),
+               "adhesion_fee": int(d.get("adhesion_fee", st["adhesion_fee"])), "cotisation_fee": int(d.get("cotisation_fee", st["cotisation_fee"]))}
     except (TypeError, ValueError):
         raise ApiError("Valeur numérique invalide.")
     if not (0 <= new["seuil"] <= 10**12 and 0 <= new["alert_pct"] <= 100 and 1 <= new["delegation_max_days"] <= 90):
         raise ApiError("Valeur hors limites (seuil ≥ 0, alerte 0–100 %, délégation 1–90 jours).")
+    if not (0 <= new["adhesion_fee"] <= 10**7 and 0 <= new["cotisation_fee"] <= 10**7):
+        raise ApiError("Frais d'adhésion et cotisation : entre 0 et 10 000 000 FCFA.")
+    new["org_contact"] = str(d.get("org_contact", st["org_contact"]))[:200]
     for k in ("rule_depense", "rule_modif", "rule_annul", "rule_exception", "proof_required"):
         new[k] = bool(d.get(k, st[k]))
     (store.update if store.get("config", "gouvernance") else store.add)("config", "gouvernance", new, g.user["username"])
@@ -1489,6 +1749,487 @@ def revoke_delegation(did):
         raise ApiError("Délégation introuvable ou déjà terminée.", 404)
     audit("Délégation révoquée", did)
     return jsonify(ok=True)
+
+
+# ================================================================== reçus de paiement, adhésions et cotisations
+FIN_MODES = ["Espèces", "Orange Money", "MTN Money", "Wave", "Virement", "Chèque"]
+RECEIPT_KINDS = {"adhesion": "Adhésion", "cotisation": "Cotisation annuelle", "autre": "Autre paiement"}
+PERIOD_RE = re.compile(r"^\d{4}(-\d{4})?$")
+
+
+def current_exercice():
+    return str(datetime.now(timezone.utc).year)
+
+
+def display_of(u):
+    return (u.get("display_name") or "").strip() or " ".join(w.capitalize() for w in re.split(r"[._\-\s]+", u["username"]) if w) or u["username"]
+
+
+def treasury_only(msg="Seule la trésorerie peut enregistrer les adhésions, les cotisations et émettre des reçus."):
+    if not can_write_finances(g.user["role"]):
+        raise ApiError(msg, 403)
+
+
+def member_paid(m, period):
+    """Montant déjà payé pour l'exercice demandé (la fiche garde l'exercice auquel se rapportent attendu / payé)."""
+    ex = (m.get("exercice") or "").strip()
+    return int(m.get("paye") or 0) if (ex == period or (ex == "" and period == current_exercice())) else 0
+
+
+def receipt_out(r, names):
+    out = {k: r[k] for k in ("id", "number", "kind", "member_id", "payer", "phone", "mode", "period", "label", "pay_date", "issued_by",
+                             "issued_at", "status", "cancelled_by", "cancelled_at", "cancel_reason", "notes")}
+    out.update(amount=int(r["amount"]), due_after=None if r["due_after"] is None else int(r["due_after"]),
+               issued_by_name=names.get(r["issued_by"], r["issued_by"]))
+    return out
+
+
+@app.get("/api/receipts")
+@need("lecteur")
+def list_receipts():
+    if g.user["role"] not in ("president", "tresorier"):
+        raise ApiError("Droits insuffisants", 403)
+    names, st, m = {u["username"]: display_of(u) for u in store.users()}, gov(), store.mandate_active()
+    return no_store(jsonify(items=[receipt_out(r, names) for r in store.receipt_list()], exercice=current_exercice(),
+                            fees={"adhesion": st["adhesion_fee"], "cotisation": st["cotisation_fee"]},
+                            org={"contact": st["org_contact"], "mandate": m["reference"] if m else ""},
+                            can_issue=can_write_finances(g.user["role"])))
+
+
+@app.post("/api/receipts")
+@need("contributeur")
+def issue_receipt():
+    """Émet un reçu (adhésion d'un nouveau membre, cotisation annuelle, autre paiement) et enregistre la recette : tout ou rien."""
+    treasury_only()
+    d, st = body(), gov()
+    rq0 = str(d.get("request_id", ""))[:40]
+    if rq0:  # même demande renvoyée (double clic, réseau lent) : on rend les reçus déjà émis, sans rien dupliquer
+        done = store.receipt_by_request(rq0)
+        if done:
+            names = {u["username"]: display_of(u) for u in store.users()}
+            return jsonify(items=[receipt_out(r, names) for r in done]), 200
+    kind = d.get("kind")
+    if kind not in RECEIPT_KINDS:
+        raise ApiError("Type de reçu inconnu.")
+    if d.get("mode") not in FIN_MODES:
+        raise ApiError("Mode de paiement invalide.")
+    mode = d["mode"]
+    pay_date = parse_date(d.get("pay_date"), "Date du paiement")
+    if pay_date > datetime.now(timezone.utc).date() + timedelta(days=1):
+        raise ApiError("La date du paiement ne peut pas être dans le futur.")
+    try:
+        amount = int(d.get("amount"))
+    except (TypeError, ValueError):
+        raise ApiError("Montant invalide.")
+    if not 0 < amount <= 10**9:
+        raise ApiError("Le montant doit être supérieur à zéro.")
+    notes, rq = str(d.get("notes", "")).strip()[:300], (str(d.get("request_id", ""))[:40] or None)
+    fee_a, fee_c = st["adhesion_fee"], st["cotisation_fee"]
+    period = str(d.get("period") or current_exercice()).strip()
+    if kind != "autre" and not PERIOD_RE.match(period):
+        raise ApiError("Exercice invalide (ex. 2026 ou 2026-2027).")
+
+    def fin(number, payer, categorie, montant):  # la recette liée, repérée par le numéro du reçu
+        return {**clean("finances", {"date": pay_date.isoformat(), "type": "Recette", "categorie": categorie, "montant": montant,
+                                      "libelle": f"Reçu {number} — {payer}", "mode": mode}, strict=True), "_recu": number}
+
+    specs = []
+    if kind == "adhesion":
+        if amount != fee_a:
+            raise ApiError(f"Le montant de l'adhésion est fixé à {fcfa(fee_a)}.")
+        nm = d.get("member") if isinstance(d.get("member"), dict) else {}
+        if not str(nm.get("nom", "")).strip():
+            raise ApiError("Le nom du nouveau membre est obligatoire.")
+        cot = 0
+        if d.get("with_cotisation"):
+            try:
+                cot = int(d.get("cotisation_amount") or fee_c)
+            except (TypeError, ValueError):
+                raise ApiError("Montant de cotisation invalide.")
+            if not 0 < cot <= fee_c:
+                raise ApiError(f"La cotisation annuelle est de {fcfa(fee_c)} au maximum.")
+        mid = uuid.uuid4().hex[:12]
+        member = clean("membres", {**{k: nm.get(k, "") for k in ("nom", "prenoms", "promotion", "telephone", "fonction")}, "statut": "Actif",
+                                    "attendu": fee_c, "paye": cot, "exercice": period, "date_adhesion": pay_date.isoformat()}, strict=True)
+        if not d.get("confirm_duplicate"):
+            key = lambda x: (str(x.get("nom", "")).strip().lower(), str(x.get("prenoms", "")).strip().lower())
+            if any(key(x) == key(member) for _, _, x in [r for r in store.records() if r[0] == "membres"]):
+                raise ApiError("Un membre portant ce nom existe déjà : utilisez le renouvellement de cotisation, ou confirmez qu'il s'agit d'une autre personne.",
+                               409, {"duplicate": True})
+        payer = f"{member['nom']} {member['prenoms']}".strip()
+        f1, f2 = uuid.uuid4().hex[:12], uuid.uuid4().hex[:12]
+        specs.append({"id": uuid.uuid4().hex[:12], "request_id": rq, "kind": "adhesion", "member_id": mid, "payer": payer, "phone": member["telephone"],
+                      "amount": fee_a, "mode": mode, "period": "", "label": "Frais d'adhésion", "pay_date": pay_date.isoformat(), "finance_id": f1, "notes": notes,
+                      "ops": lambda n: [("create", "membres", mid, member), ("create", "finances", f1, fin(n, payer, "Adhésions", fee_a))]})
+        if cot:
+            specs.append({"id": uuid.uuid4().hex[:12], "request_id": f"{rq}:c" if rq else None, "kind": "cotisation", "member_id": mid, "payer": payer,
+                          "phone": member["telephone"], "amount": cot, "mode": mode, "period": period, "label": f"Cotisation annuelle {period}",
+                          "pay_date": pay_date.isoformat(), "finance_id": f2, "due_after": fee_c - cot, "notes": notes,
+                          "ops": lambda n: [("create", "finances", f2, fin(n, payer, "Cotisations", cot))]})
+    elif kind == "cotisation":
+        m = store.get("membres", str(d.get("member_id", "")))
+        if m is None:
+            raise ApiError("Membre introuvable.", 404)
+        paid = member_paid(m, period)
+        due = max(0, fee_c - paid)
+        if due <= 0:
+            raise ApiError(f"Ce membre est déjà à jour pour l'exercice {period}.", 409)
+        if amount > due:
+            raise ApiError(f"Le montant dépasse le reste dû ({fcfa(due)}) pour l'exercice {period}.")
+        newm = clean("membres", {**m, "attendu": fee_c, "paye": paid + amount, "exercice": period,
+                                  "statut": "Actif" if paid + amount >= fee_c else m.get("statut", "")})
+        payer, mid, fid = f"{m.get('nom', '')} {m.get('prenoms', '')}".strip(), str(d["member_id"]), uuid.uuid4().hex[:12]
+        specs.append({"id": uuid.uuid4().hex[:12], "request_id": rq, "kind": "cotisation", "member_id": mid, "payer": payer, "phone": m.get("telephone", ""),
+                      "amount": amount, "mode": mode, "period": period, "label": f"Cotisation annuelle {period}", "pay_date": pay_date.isoformat(),
+                      "finance_id": fid, "due_after": due - amount, "notes": notes,
+                      "ops": lambda n: [("update", "membres", mid, newm), ("create", "finances", fid, fin(n, payer, "Cotisations", amount))]})
+    else:
+        payer, label = str(d.get("payer", "")).strip()[:120], str(d.get("label", "")).strip()[:200]
+        if not payer or not label:
+            raise ApiError("Le nom du payeur et l'objet du paiement sont obligatoires.")
+        cat, fid = str(d.get("categorie", "")).strip()[:60] or "Autres recettes", uuid.uuid4().hex[:12]
+        specs.append({"id": uuid.uuid4().hex[:12], "request_id": rq, "kind": "autre", "member_id": None, "payer": payer, "phone": str(d.get("phone", ""))[:40],
+                      "amount": amount, "mode": mode, "period": "", "label": label, "pay_date": pay_date.isoformat(), "finance_id": fid, "notes": notes,
+                      "ops": lambda n: [("create", "finances", fid, fin(n, payer, cat, amount))]})
+    rows = store.receipt_issue(specs, g.user["username"], int(time.time()))
+    names = {u["username"]: display_of(u) for u in store.users()}
+    for r in rows:
+        audit("Reçu émis", r["number"], f"{r['label']} · {fcfa(r['amount'])} · {r['payer']}")
+    return jsonify(items=[receipt_out(r, names) for r in rows]), 201
+
+
+@app.post("/api/receipts/<rid>/cancel")
+@need("contributeur")
+def cancel_receipt(rid):
+    """Annule un reçu (jamais supprimé : la numérotation reste continue). Motif obligatoire ; le président est informé."""
+    treasury_only()
+    reason = str(body().get("reason", "")).strip()[:300]
+    if len(reason) < 5:
+        raise ApiError("Le motif d'annulation est obligatoire (5 caractères minimum).")
+    r = store.receipt_get(rid)
+    if not r:
+        raise ApiError("Reçu introuvable", 404)
+    if r["status"] != "valide":
+        raise ApiError("Ce reçu est déjà annulé.", 409)
+    ops = []
+    if r["finance_id"] and store.get("finances", r["finance_id"]) is not None:
+        ops.append(("delete", "finances", r["finance_id"]))
+    m = store.get("membres", r["member_id"]) if r["member_id"] else None
+    if m is not None:
+        if r["kind"] == "cotisation":
+            ex = (m.get("exercice") or "").strip()
+            if not (ex == r["period"] or (ex == "" and r["period"] == current_exercice())):
+                raise ApiError("Un paiement plus récent existe pour ce membre : annulez d'abord les reçus plus récents.", 409)
+            ops.append(("update", "membres", r["member_id"], clean("membres", {**m, "paye": max(0, int(m.get("paye") or 0) - int(r["amount"]))})))
+        elif r["kind"] == "adhesion" and (m.get("date_adhesion") or "") == r["pay_date"]:
+            ops.append(("update", "membres", r["member_id"], clean("membres", {**m, "date_adhesion": ""})))
+    notes = [(store.users_by_role("president"), "financiere", "Reçu annulé", f"{r['number']} · {fcfa(r['amount'])} · {r['payer']} — motif : {reason}")]
+    try:
+        res = store.receipt_cancel(rid, g.user["username"], int(time.time()), reason, ops, notes)
+    except LookupError:
+        raise ApiError("Les données liées à ce reçu ont changé : réessayez.", 409)
+    if res != "ok":
+        raise ApiError("Ce reçu est déjà annulé.", 409)
+    audit("Reçu annulé", r["number"], f"{fcfa(r['amount'])} · {r['payer']} · {reason}")
+    return jsonify(ok=True)
+
+
+# ================================================================== partenaires : photos, sollicitations, contributions
+SOL_STATUS = {"en_attente": "En attente de réponse", "acceptee": "Acceptée", "refusee": "Refusée", "engagement": "Engagement de contribution confirmé",
+              "partielle": "Partiellement payée", "payee": "Entièrement payée"}
+SOL_MANUAL = ("en_attente", "acceptee", "refusee", "engagement")  # « partielle » et « payée » suivent automatiquement les encaissements
+PARTNER_CAT = "Contributions partenaires"
+PHOTO_MAX = 2 * 1024 * 1024
+
+
+def money(v, label_="Montant", minimum=0):
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        raise ApiError(f"{label_} invalide.")
+    if not (minimum <= n <= 10**12):
+        raise ApiError(f"{label_} invalide.")
+    return n
+
+
+def names_map():
+    return {u["username"]: display_of(u) for u in store.users()}
+
+
+def sol_out(r, names):
+    return {**{k: r[k] for k in ("id", "partner_id", "sent_date", "motif", "status", "response_date", "response_note", "created_by", "created_at", "updated_by", "updated_at")},
+            "amount_requested": int(r["amount_requested"]), "amount_promised": int(r["amount_promised"]), "collected": int(r["collected"]),
+            "updated_by_name": names.get(r["updated_by"], r["updated_by"])}
+
+
+def ctb_out(r, names):
+    return {**{k: r[k] for k in ("id", "number", "partner_id", "solicitation_id", "received_date", "motif", "mode", "notes", "status", "recorded_by", "recorded_at",
+                                  "cancelled_by", "cancelled_at", "cancel_reason", "replaces")},
+            "amount": int(r["amount"]), "recorded_by_name": names.get(r["recorded_by"], r["recorded_by"])}
+
+
+def not_future(d, label_):
+    if d > datetime.now(timezone.utc).date() + timedelta(days=1):
+        raise ApiError(f"{label_} ne peut pas être dans le futur.")
+
+
+@app.get("/api/partners/<pid>/photo")
+@need("lecteur")
+def partner_photo(pid):
+    rec = store.photo_get(pid)
+    if not rec:
+        raise ApiError("Aucune photo", 404)
+    r = Response(base64.b64decode(rec["b64"]), mimetype=rec["mime"])
+    r.headers["Cache-Control"] = "private, no-cache"
+    r.set_etag(rec["v"])
+    return r.make_conditional(request)
+
+
+@app.put("/api/partners/<pid>/photo")
+@need("contributeur")
+def set_partner_photo(pid):
+    partner = store.get("partenaires", pid)
+    if partner is None:
+        raise ApiError("Partenaire introuvable", 404)
+    f = request.files.get("file")
+    if not f:
+        raise ApiError("Aucun fichier reçu.")
+    raw = f.read(PHOTO_MAX + 1)
+    if len(raw) > PHOTO_MAX:
+        raise ApiError("Image trop lourde : 2 Mo maximum.")
+    mime = sniff_image(raw)
+    if not mime:
+        raise ApiError("Format non pris en charge : utilisez une image PNG, JPG ou WebP.")
+    v = secrets.token_hex(4)
+    store.photo_put(pid, mime, base64.b64encode(raw).decode(), v, g.user["username"], int(time.time()))
+    audit("Photo de partenaire enregistrée", "partenaires", partner.get("nom", ""))
+    return jsonify(ok=True, v=v)
+
+
+@app.delete("/api/partners/<pid>/photo")
+@need("contributeur")
+def delete_partner_photo(pid):
+    partner = store.get("partenaires", pid)
+    if not store.photo_delete(pid):
+        raise ApiError("Aucune photo à supprimer", 404)
+    audit("Photo de partenaire supprimée", "partenaires", (partner or {}).get("nom", ""))
+    return jsonify(ok=True)
+
+
+@app.get("/api/partners/overview")
+@need("lecteur")
+def partners_overview():
+    names = names_map()
+    return no_store(jsonify(solicitations=[sol_out(r, names) for r in store.sol_list()], contributions=[ctb_out(r, names) for r in store.ctb_list()],
+                            photos=store.photo_versions(), statuses=SOL_STATUS, can_collect=can_write_finances(g.user["role"])))
+
+
+@app.get("/api/partners/<pid>/history")
+@need("lecteur")
+def partner_history(pid):
+    names = names_map()
+    return no_store(jsonify(events=[{**{k: e[k] for k in ("id", "solicitation_id", "at", "by_user", "kind", "detail")}, "amount": None if e["amount"] is None else int(e["amount"]),
+                                     "by_name": names.get(e["by_user"], e["by_user"])} for e in store.events(pid)]))
+
+
+def sol_fields(d, partner, old=None):
+    """Valeurs validées d'une sollicitation (création ou modification)."""
+    base = old or {}
+    sent = parse_date(d.get("sent_date", base.get("sent_date") or datetime.now(timezone.utc).date().isoformat()), "Date d'envoi")
+    not_future(sent, "La date d'envoi")
+    motif = str(d.get("motif", base.get("motif", ""))).strip()[:300]
+    if len(motif) < 3:
+        raise ApiError("Le motif de la sollicitation est obligatoire.")
+    requested = money(d.get("amount_requested", base.get("amount_requested", 0)), "Montant sollicité", 1)
+    promised = money(d.get("amount_promised", base.get("amount_promised", 0)) or 0, "Montant promis")
+    return sent.isoformat(), motif, requested, promised
+
+
+@app.post("/api/solicitations")
+@need("contributeur")
+def create_solicitation():
+    d = body()
+    partner = store.get("partenaires", str(d.get("partner_id", "")))
+    if partner is None:
+        raise ApiError("Partenaire introuvable", 404)
+    sent, motif, requested, promised = sol_fields(d, partner)
+    status = d.get("status") or "en_attente"
+    if status not in SOL_MANUAL:
+        raise ApiError("Statut invalide.")
+    if status == "engagement" and promised <= 0:
+        raise ApiError("Indiquez le montant promis pour confirmer l'engagement.")
+    resp = str(d.get("response_date") or "")
+    if status != "en_attente":
+        resp = parse_date(resp or sent, "Date de réponse").isoformat()
+    sid = uuid.uuid4().hex[:12]
+    store.sol_create({"id": sid, "partner_id": d["partner_id"], "sent_date": sent, "motif": motif, "amount_requested": requested, "amount_promised": promised,
+                      "status": status, "response_date": resp, "response_note": str(d.get("response_note", "")).strip()[:500]}, g.user["username"], int(time.time()))
+    audit("Sollicitation enregistrée", partner.get("nom", ""), f"{fcfa(requested)} · {motif}")
+    return jsonify(id=sid), 201
+
+
+@app.put("/api/solicitations/<sid>")
+@need("contributeur")
+def update_solicitation(sid):
+    s = store.sol_get(sid)
+    if not s:
+        raise ApiError("Sollicitation introuvable", 404)
+    d = body()
+    sent, motif, requested, promised = sol_fields(d, None, s)
+    collected, old_status = int(s["collected"]), s["status"]
+    status = d.get("status", old_status)
+    note = str(d.get("response_note", s["response_note"] or "")).strip()[:500]
+    if status != old_status:
+        if status not in SOL_MANUAL:
+            raise ApiError("Les statuts « partiellement payée » et « entièrement payée » suivent automatiquement les contributions encaissées.")
+        if collected > 0:
+            raise ApiError("Des contributions ont déjà été encaissées : le statut suit les paiements.", 409)
+    if status == "refusee" and collected > 0:
+        raise ApiError("Impossible de marquer comme refusée une sollicitation déjà payée en partie.", 409)
+    if status == "engagement" and promised <= 0:
+        raise ApiError("Indiquez le montant promis pour confirmer l'engagement.")
+    if collected > requested and promised == 0:
+        raise ApiError("Le montant sollicité ne peut pas être inférieur aux sommes déjà encaissées.")
+    resp = s["response_date"] or ""
+    if status != old_status and status != "en_attente":
+        resp = parse_date(d.get("response_date") or datetime.now(timezone.utc).date().isoformat(), "Date de réponse").isoformat()
+    new = {"partner_id": s["partner_id"], "sent_date": sent, "motif": motif, "amount_requested": requested, "amount_promised": promised, "status": status,
+           "response_date": resp, "response_note": note}
+    ev = []
+    if status != old_status:
+        ev.append(("statut", f"{SOL_STATUS[old_status]} → {SOL_STATUS[status]}" + (f" · {note}" if note else ""), None))
+    elif note != (s["response_note"] or ""):
+        ev.append(("reponse", f"Réponse / remarque : {note}", None))
+    if promised != int(s["amount_promised"]):
+        ev.append(("promesse", f"Montant promis : {int(s['amount_promised'])} → {promised} FCFA", promised))
+    if (motif, requested, sent) != (s["motif"], int(s["amount_requested"]), s["sent_date"]):
+        ev.append(("modification", f"Sollicitation modifiée : {motif} · {requested} FCFA · envoyée le {sent}", requested))
+    store.sol_apply(sid, new, ev, g.user["username"], int(time.time()))
+    audit("Sollicitation modifiée", sid, f"{SOL_STATUS[status]} · promis {fcfa(promised)}")
+    return jsonify(ok=True)
+
+
+@app.delete("/api/solicitations/<sid>")
+@need("president")
+def delete_solicitation(sid):
+    s = store.sol_get(sid)
+    if not s:
+        raise ApiError("Sollicitation introuvable", 404)
+    if any(c["solicitation_id"] == sid for c in store.ctb_list(s["partner_id"])):
+        raise ApiError("Des contributions sont liées à cette sollicitation : elle fait partie de l'historique financier et ne peut pas être supprimée.", 409)
+    store.sol_delete(sid)
+    audit("Sollicitation supprimée", sid, f"{s['motif']} · {fcfa(s['amount_requested'])}")
+    return jsonify(ok=True)
+
+
+def ctb_spec(d, partner, sol, cid, rq, collected_other=0):
+    """Contribution validée + écriture de recette liée (catégorie dédiée, références partenaire / sollicitation)."""
+    amount = money(d.get("amount"), "Montant", 1)
+    rec = parse_date(d.get("received_date"), "Date de réception")
+    not_future(rec, "La date de réception")
+    mode = d.get("mode")
+    if mode not in FIN_MODES:
+        raise ApiError("Mode de paiement invalide.")
+    motif = str(d.get("motif") or (sol["motif"] if sol else "")).strip()[:300]
+    if len(motif) < 3:
+        raise ApiError("Le motif de la contribution est obligatoire.")
+    if sol:
+        target = int(sol["amount_promised"] or sol["amount_requested"])
+        if collected_other + amount > target and not d.get("confirm_over"):
+            raise ApiError(f"Avec ce versement, le total encaissé ({fcfa(collected_other + amount)}) dépasse le montant attendu ({fcfa(target)}).",
+                           409, {"over": True, "target": target, "collected": collected_other})
+    pid, sid, fid = partner["_id"], sol["id"] if sol else "", uuid.uuid4().hex[:12]
+    pname = partner.get("nom", "")
+
+    def ops(number):
+        return [("create", "finances", fid, {**clean("finances", {"date": rec.isoformat(), "type": "Recette", "categorie": PARTNER_CAT, "montant": amount,
+                                                                "libelle": f"{pname} — {motif}", "mode": mode}, strict=True),
+                                             "_contrib": cid, "_ctb": number, "_partner": pid, "_sol": sid})]
+    return {"id": cid, "request_id": rq, "partner_id": pid, "solicitation_id": sid or None, "amount": amount, "received_date": rec.isoformat(), "motif": motif,
+            "mode": mode, "notes": str(d.get("notes", "")).strip()[:300], "finance_id": fid, "ops": ops,
+            "detail": lambda n: f"Contribution {n} encaissée : {fcfa(amount)} ({motif}) le {rec.isoformat()}",
+            "notes_fn": lambda n: [(store.users_by_role("president"), "financiere", "Contribution de partenaire reçue", f"{pname} · {fcfa(amount)} · {motif} ({n})")]}
+
+
+def partner_and_sol(d):
+    pid = str(d.get("partner_id", ""))
+    partner = store.get("partenaires", pid)
+    if partner is None:
+        raise ApiError("Partenaire introuvable", 404)
+    partner = {**partner, "_id": pid}
+    sol = None
+    if d.get("solicitation_id"):
+        sol = store.sol_get(str(d["solicitation_id"]))
+        if not sol or sol["partner_id"] != pid:
+            raise ApiError("Sollicitation introuvable pour ce partenaire.", 404)
+        if sol["status"] == "refusee":
+            raise ApiError("Cette sollicitation a été refusée : modifiez d'abord la réponse du partenaire.", 409)
+    return partner, sol
+
+
+@app.post("/api/contributions")
+@need("contributeur")
+def record_contribution():
+    """Encaisse une contribution : elle devient une recette dans les finances (catégorie « Contributions partenaires »), en une transaction."""
+    treasury_only("Seule la trésorerie enregistre les contributions encaissées : elles alimentent les finances.")
+    d = body()
+    rq = str(d.get("request_id", ""))[:40] or None
+    if rq and store.ctb_by_request(rq):
+        return jsonify(contribution=ctb_out(store.ctb_by_request(rq), names_map())), 200
+    partner, sol = partner_and_sol(d)
+    cid = uuid.uuid4().hex[:12]
+    spec = ctb_spec(d, partner, sol, cid, rq, int(sol["collected"]) if sol else 0)
+    row = store.ctb_record(spec, g.user["username"], int(time.time()))
+    audit("Contribution encaissée", row["number"], f"{partner.get('nom', '')} · {fcfa(row['amount'])} · {row['motif']}")
+    return jsonify(contribution=ctb_out(row, names_map())), 201
+
+
+@app.post("/api/contributions/<cid>/cancel")
+@need("contributeur")
+def cancel_contribution(cid):
+    treasury_only("Seule la trésorerie peut annuler une contribution encaissée.")
+    reason = str(body().get("reason", "")).strip()[:300]
+    if len(reason) < 5:
+        raise ApiError("Le motif d'annulation est obligatoire (5 caractères minimum).")
+    c = store.ctb_get(cid)
+    if not c:
+        raise ApiError("Contribution introuvable", 404)
+    if c["status"] != "valide":
+        raise ApiError("Cette contribution est déjà annulée.", 409)
+    ops = [("delete", "finances", c["finance_id"])] if c["finance_id"] and store.get("finances", c["finance_id"]) is not None else []
+    partner = store.get("partenaires", c["partner_id"]) or {}
+    notes = [(store.users_by_role("president"), "financiere", "Contribution annulée", f"{c['number']} · {partner.get('nom', '')} · {fcfa(c['amount'])} — motif : {reason}")]
+    if store.ctb_cancel(cid, g.user["username"], int(time.time()), reason, ops, notes) != "ok":
+        raise ApiError("Cette contribution est déjà annulée.", 409)
+    audit("Contribution annulée", c["number"], f"{partner.get('nom', '')} · {fcfa(c['amount'])} · {reason}")
+    return jsonify(ok=True)
+
+
+@app.put("/api/contributions/<cid>")
+@need("contributeur")
+def correct_contribution(cid):
+    """Correction d'une contribution : l'ancienne est annulée (conservée dans l'historique) et la nouvelle prend sa place, en une transaction."""
+    treasury_only("Seule la trésorerie peut corriger une contribution encaissée.")
+    d = body()
+    reason = str(d.get("reason", "")).strip()[:300]
+    if len(reason) < 5:
+        raise ApiError("Le motif de la correction est obligatoire (5 caractères minimum).")
+    c = store.ctb_get(cid)
+    if not c:
+        raise ApiError("Contribution introuvable", 404)
+    if c["status"] != "valide":
+        raise ApiError("Seule une contribution valide peut être corrigée.", 409)
+    partner, sol = partner_and_sol({**d, "partner_id": c["partner_id"], "solicitation_id": c["solicitation_id"]})
+    others = int(sol["collected"]) - int(c["amount"]) if sol else 0
+    new_id = uuid.uuid4().hex[:12]
+    spec = ctb_spec({**d, "received_date": d.get("received_date") or c["received_date"]}, partner, sol, new_id, None, others)
+    ops = [("delete", "finances", c["finance_id"])] if c["finance_id"] and store.get("finances", c["finance_id"]) is not None else []
+    notes = [(store.users_by_role("president"), "financiere", "Contribution corrigée", f"{c['number']} → {partner.get('nom', '')} · {fcfa(spec['amount'])} — motif : {reason}")]
+    row = store.ctb_correct(cid, spec, g.user["username"], int(time.time()), reason, ops, notes)
+    if not row:
+        raise ApiError("Cette contribution a déjà été modifiée.", 409)
+    audit("Contribution corrigée", c["number"], f"{fcfa(c['amount'])} → {fcfa(row['amount'])} · {reason}")
+    return jsonify(contribution=ctb_out(row, names_map()))
 
 
 # ================================================================== coffre des accès (YouTube, TikTok, WhatsApp, Facebook, Gmail…)

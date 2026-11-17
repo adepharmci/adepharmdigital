@@ -60,7 +60,7 @@ function CardTitle({ icon: Icon, color = 'text-brand-500', children, action, onA
 const rise = (i) => ({ initial: { opacity: 0, y: 18 }, animate: { opacity: 1, y: 0 }, transition: { delay: 0.1 + i * 0.07, duration: 0.45 } });
 
 export default function Dashboard({ me, go }) {
-  const { D, recent, notif, mandate } = useData();
+  const { D, recent, notif, mandate, gov } = useData();
   const { dark } = useTheme();
   const role = me.role;
   const noFin = hidden('finances', role);
@@ -75,14 +75,17 @@ export default function Dashboard({ me, go }) {
   const k = useMemo(() => {
     const M = D.membres;
     const actifs = M.filter((x) => x.statut === 'Actif').length;
-    const att = M.reduce((s, x) => s + (+x.attendu || 0), 0);
-    const pay = M.reduce((s, x) => s + (+x.paye || 0), 0);
+    // une cotisation payée pour un autre exercice ne compte pas pour l'année en cours
+    const cy = String(new Date().getFullYear()), eff = (x) => !x.exercice || x.exercice.includes(cy);
+    const P = (x) => (eff(x) ? +x.paye || 0 : 0), Att = (x) => (eff(x) ? +x.attendu || 0 : gov?.cotisation_fee ?? 5000);
+    const att = M.reduce((s, x) => s + Att(x), 0);
+    const pay = M.reduce((s, x) => s + P(x), 0);
     const enCours = D.projets.filter((x) => x.statut === 'En cours').length;
     const upcoming = D.activites.filter((x) => x.date >= today && !['Réalisée', 'Annulée'].includes(x.statut)).sort((a, b) => (a.date < b.date ? -1 : 1));
     const avenir = upcoming.filter((x) => ['Prévue', 'Confirmée'].includes(x.statut)).length;
-    const conc = M.filter((x) => (+x.attendu || 0) > 0 || (+x.paye || 0) > 0);
-    const ajour = conc.filter((x) => (+x.attendu || 0) > 0 && (+x.paye || 0) >= (+x.attendu || 0)).length;
-    const part = conc.filter((x) => (+x.paye || 0) > 0).length - ajour;
+    const conc = M.filter((x) => Att(x) > 0 || P(x) > 0);
+    const ajour = conc.filter((x) => Att(x) > 0 && P(x) >= Att(x)).length;
+    const part = conc.filter((x) => P(x) > 0).length - ajour;
     const cot = [
       { name: 'À jour', value: ajour, color: '#1f6feb' },
       { name: 'Partielles', value: Math.max(0, part), color: '#f59e0b' },
@@ -100,7 +103,7 @@ export default function Dashboard({ me, go }) {
   const pct = total ? Math.round((k.cot[0].value / total) * 100) : 0;
   const canWrite = role !== 'lecteur';
   const actions = [
-    canWrite && ['Ajouter un membre', UserPlus, 'from-blue-600 to-blue-800 shadow-blue-600/30', 'membres'],
+    me.finance_write && ['Nouvelle adhésion', UserPlus, 'from-blue-600 to-blue-800 shadow-blue-600/30', 'rec', { kind: 'adhesion' }],
     me.finance_write && ['Enregistrer une recette', Coins, 'from-emerald-500 to-emerald-700 shadow-emerald-600/30', 'finances'],
     canWrite && ['Planifier une activité', CalendarPlus, 'from-violet-600 to-purple-800 shadow-violet-600/30', 'activites'],
     canWrite && ['Déposer un document', FileUp, 'from-sky-500 to-cyan-600 shadow-sky-600/30', 'arc'],
@@ -301,8 +304,8 @@ export default function Dashboard({ me, go }) {
       {actions.length > 0 && (
         <motion.div {...rise(5)} className="card flex flex-wrap items-center gap-3 p-4">
           <span className="flex items-center gap-2 pr-2 font-bold text-slate-900 dark:text-white"><Zap className="size-5 text-amber-500" />Actions rapides</span>
-          {actions.map(([label, Icon, grad, tab]) => (
-            <motion.button key={label} whileHover={{ y: -2 }} whileTap={{ scale: 0.97 }} onClick={() => go(tab, { add: true })}
+          {actions.map(([label, Icon, grad, tab, opt]) => (
+            <motion.button key={label} whileHover={{ y: -2 }} whileTap={{ scale: 0.97 }} onClick={() => go(tab, opt || { add: true })}
               className={cx('flex cursor-pointer items-center gap-2.5 rounded-full bg-gradient-to-r px-5 py-3 text-sm font-semibold text-white shadow-lg', grad)}>
               <Icon className="size-5" />{label}
             </motion.button>

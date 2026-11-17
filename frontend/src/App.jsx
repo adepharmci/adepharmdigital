@@ -18,15 +18,20 @@ import Audit from './pages/Audit';
 import Validations from './pages/Validations';
 import Governance from './pages/Governance';
 import Vault from './pages/Vault';
+import Receipts from './pages/Receipts';
+import Partners from './pages/Partners';
+import { PrintProvider } from './components/PrintPortal';
 import Settings from './pages/Settings';
 
 function Page({ view, me, go }) {
-  const { tab, pid, q, add, vid } = view;
+  const { tab, pid, q, add, vid, kind } = view;
   if (tab === 'dash') return <Dashboard me={me} go={go} />;
   if (tab === 'val' && (['president', 'tresorier'].includes(me.role) || me.decider)) return <Validations me={me} go={go} vid={vid} />;
   if (tab === 'gov' && me.role === 'president') return <Governance me={me} />;
   if (tab === 'vault' && me.role === 'president') return <Vault />;
+  if (tab === 'rec' && ['president', 'tresorier'].includes(me.role)) return <Receipts me={me} kind={kind} />;
   if (tab === 'partenaires' && pid) return <PartnerDetail pid={pid} me={me} go={go} />;
+  if (tab === 'partenaires') return <Partners me={me} go={go} q={q || ''} />;
   if (tab === 'ressources') return <Library me={me} openAdd={add} />;
   if (tab === 'arc') return <Archives me={me} />;
   if (tab === 'sav') return <Backup me={me} />;
@@ -42,10 +47,10 @@ function Page({ view, me, go }) {
 function Shell({ me: me0, onLogout }) {
   const { loaded, error, notif } = useData();
   const me = notif.flags ? { ...me0, ...notif.flags } : me0; // rôle et droits mis à jour en direct (délégation, nouveau mandat…)
-  const [view, setView] = useState({ tab: 'dash', pid: null, q: '', add: false, vid: null, n: 0 });
+  const [view, setView] = useState({ tab: 'dash', pid: null, q: '', add: false, vid: null, kind: null, n: 0 });
   const [menu, setMenu] = useState(false);
   const go = useCallback((tab, o = {}) => {
-    setView((v) => ({ tab, pid: o.pid || null, q: o.q || '', add: !!o.add, vid: o.vid || null, n: v.n + 1 }));
+    setView((v) => ({ tab, pid: o.pid || null, q: o.q || '', add: !!o.add, vid: o.vid || null, kind: o.kind || null, n: v.n + 1 }));
     window.scrollTo({ top: 0 });
   }, []);
   const activeTab = view.tab;
@@ -86,7 +91,7 @@ export default function App() {
       ) : !me ? (
         <Login onLogin={setMe} />
       ) : (
-        <DataProvider key={me.username}><Shell me={me} onLogout={logout} /></DataProvider>
+        <DataProvider key={me.username}><PrintProvider><Shell me={me} onLogout={logout} /></PrintProvider></DataProvider>
       )}
     </ToastProvider>
   );

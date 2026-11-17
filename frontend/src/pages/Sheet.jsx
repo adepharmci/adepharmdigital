@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
-import { Globe, EyeOff, Lock, ShieldCheck, Paperclip, Pencil, Plus, Search, Trash2 } from 'lucide-react';
+import { Globe, EyeOff, Handshake as HandshakeIcon, Lock, ShieldCheck, Paperclip, Pencil, Plus, Receipt, RefreshCw, Search, Trash2, UserPlus } from 'lucide-react';
 import { Banknote, Coins, Handshake, Wallet } from 'lucide-react';
 import { DEF, dfr, fmt, todayStr } from '../lib/config';
 import { useData } from '../lib/data';
@@ -24,6 +24,11 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
   const can = isFin ? !!me.finance_write : role !== 'lecteur';
   const canDel = isFin ? !!me.finance_write : isPres;
   const [vform, setVform] = useState(null);
+  const isMem = tab === 'membres';
+  // Adhésions et cotisations : réservées à la trésorerie ; le reste de la fiche reste modifiable
+  const visibleField = (k) => !(k === 'publie' && !isPres)
+    && !(isMem && ['attendu', 'paye', 'exercice', 'date_adhesion'].includes(k) && !me.finance_write)
+    && !(isMem && k === 'statut' && !(me.finance_write || isPres));
   const isPartner = tab === 'partenaires';
   const [q, setQ] = useState(initialQ);
   const [sf, setSf] = useState('');
@@ -65,6 +70,8 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
     setBusy(false);
   };
   const remove = async (row) => {
+    if (isFin && row._contrib) { ctbLock(row); return; }
+    if (isFin && row._recu) { recuLock(row); return; }
     if (isFin && row._val) { setVform({ kind: 'annulation', target: row.id }); return; }
     if (!confirm(isPartner ? 'Supprimer ce partenaire et toutes ses transactions ?' : 'Supprimer cette ligne ?')) return;
     try { await del(tab, row.id); toast('Supprimé.'); }
@@ -73,7 +80,11 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
       else toast('Suppression refusée : ' + x.message, 'err');
     }
   };
-  const editRow = (row) => { if (isFin && row._val) setVform({ kind: 'modification', target: row.id }); else openForm(row); };
+  const ctbLock = (row) => { toast(`Cette recette est la contribution ${row._ctb} d’un partenaire : annulez-la ou corrigez-la depuis « Partenaires ».`, 'err'); go('partenaires', { pid: row._partner }); };
+  const recuLock = (row) => { toast(`Cette recette provient du reçu ${row._recu} : gérez-la depuis « Reçus de paiement ».`, 'err'); go('rec'); };
+  const editRow = (row) => {
+    if (isFin && row._contrib) { ctbLock(row); return; }
+    if (isFin && row._recu) { recuLock(row); return; } if (isFin && row._val) setVform({ kind: 'modification', target: row.id }); else openForm(row); };
   const togglePublish = async (r) => {
     try { await set('projets', r.id, { ...r, publie: r.publie === 'Oui' ? 'Non' : 'Oui' }); toast(r.publie === 'Oui' ? 'Projet retiré du site public.' : 'Projet publié sur le site public.'); }
     catch (x) { toast(x.message, 'err'); }
@@ -86,7 +97,7 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
     if (k === 'publie') return v === 'Oui' ? <Badge value="Publié" t="green" /> : <span className="text-slate-400">—</span>;
     if (k === 'avancement') return <div className="w-36"><Progress value={+v || 0} /></div>;
     if (Array.isArray(ty)) return <Badge value={v} />;
-    if (tab === 'finances' && k === 'montant') return <span className="inline-flex items-center gap-1.5"><b className={x.type === 'Recette' ? 'text-emerald-600' : 'text-red-600'}>{x.type === 'Recette' ? '+' : '−'}{fmt(v)}</b>{x._val && <span title="Validée par le président"><Lock className="size-3.5 text-brand-500" /></span>}</span>;
+    if (tab === 'finances' && k === 'montant') return <span className="inline-flex items-center gap-1.5"><b className={x.type === 'Recette' ? 'text-emerald-600' : 'text-red-600'}>{x.type === 'Recette' ? '+' : '−'}{fmt(v)}</b>{x._val && <span title="Validée par le président"><Lock className="size-3.5 text-brand-500" /></span>}{x._recu && <span title={`Reçu ${x._recu}`}><Receipt className="size-3.5 text-emerald-600" /></span>}{x._contrib && <span title={`Contribution ${x._ctb}`}><HandshakeIcon className="size-3.5 text-violet-600" /></span>}</span>;
     if (ty === 'n') return fmt(v);
     if (ty === 'd') return dfr(v);
     if (isPartner && k === 'nom') return <button className="cursor-pointer font-semibold text-brand-500 hover:underline" onClick={() => go('partenaires', { pid: x.id })}>{v}</button>;
@@ -98,8 +109,13 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
     <div>
       <PageHero icon={P.icon} title={title} subtitle={P.sub}>
         {isFin && role === 'tresorier' && <button className="btn bg-white/15 text-white ring-1 ring-white/30 hover:bg-white/25" onClick={() => setVform({})}><ShieldCheck className="size-4" />Demande de validation</button>}
-        {can && <button className="btn bg-white text-brand-600 shadow-lg hover:bg-blue-50" onClick={() => openForm(null)}><Plus className="size-4" />Ajouter</button>}
+        {isMem && me.finance_write && <button className="btn bg-white text-brand-600 shadow-lg hover:bg-blue-50" onClick={() => go('rec', { kind: 'adhesion' })}><UserPlus className="size-4" />Nouvelle adhésion</button>}
+        {isMem && me.finance_write && <button className="btn bg-white/15 text-white ring-1 ring-white/30 hover:bg-white/25" onClick={() => openForm(null)}><Plus className="size-4" />Ancien membre</button>}
+        {!isMem && can && <button className="btn bg-white text-brand-600 shadow-lg hover:bg-blue-50" onClick={() => openForm(null)}><Plus className="size-4" />Ajouter</button>}
       </PageHero>
+      {isMem && !me.finance_write && (
+        <p className="mb-4 flex items-center gap-2 rounded-2xl bg-brand-50 p-3 text-sm text-brand-700 dark:bg-brand-500/10 dark:text-brand-300"><ShieldCheck className="size-4 shrink-0" />Les nouvelles adhésions et les cotisations annuelles sont enregistrées par la trésorerie, qui émet le reçu de paiement.</p>
+      )}
       {isFin && !me.finance_write && (
         <p className="mb-4 flex items-center gap-2 rounded-2xl bg-brand-50 p-3 text-sm text-brand-700 dark:bg-brand-500/10 dark:text-brand-300"><ShieldCheck className="size-4 shrink-0" />Supervision : vous consultez la trésorerie. Les opérations sont saisies par le trésorier ; vous validez ses demandes dans « Notifications & validations ».</p>
       )}
@@ -139,6 +155,7 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
                 <td className="td"><button className="btn btn-ghost btn-sm" onClick={() => setDocs(x)}><Paperclip className="size-3.5" />{FC[tab + ':' + x.id] || 0}</button></td>
                 {can && (
                   <td className="td sticky-act"><div className="flex items-center justify-end gap-1">
+                    {isMem && me.finance_write && <button className="icon-btn text-brand-500" onClick={() => go('rec', { kind: 'cotisation', memberId: x.id })} title="Renouveler la cotisation (reçu)"><RefreshCw className="size-4" /></button>}
                     <button className="icon-btn" onClick={() => editRow(x)} title={isFin && x._val ? 'Demander une modification' : 'Modifier'}><Pencil className="size-4" /></button>
                     {tab === 'projets' && isPres && <button className="icon-btn" onClick={() => togglePublish(x)} title={x.publie === 'Oui' ? 'Retirer du site' : 'Publier sur le site'}>{x.publie === 'Oui' ? <EyeOff className="size-4" /> : <Globe className="size-4" />}</button>}
                     {canDel && <button className="icon-btn hover:!text-red-600" onClick={() => remove(x)} title={isFin && x._val ? 'Demander l’annulation' : 'Supprimer'}><Trash2 className="size-4" /></button>}
@@ -155,7 +172,7 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
       <Modal open={!!form} onClose={() => setForm(null)} title={form?.id ? `Modifier — ${title}` : `Ajouter — ${title}`} icon={P.icon} wide>
         {form && (
           <form onSubmit={submit} className="grid gap-4 sm:grid-cols-2">
-            {fields.filter(([k]) => k !== 'publie' || isPres).map(([k, l, ty]) => (
+            {fields.filter(([k]) => visibleField(k)).map(([k, l, ty]) => (
               <Field key={k} label={l + (k === first ? ' *' : '')} full={ty === 'x'}>
                 <FieldInput ty={ty} value={form.v[k]} onChange={(val) => setForm((f) => ({ ...f, v: { ...f.v, [k]: val } }))} autoFocus={k === first} />
               </Field>

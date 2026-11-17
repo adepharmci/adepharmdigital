@@ -34,3 +34,17 @@ Sans Docker : `cd frontend && npm install && npm run build`, puis copier le cont
 - Page **Accès des chaînes** (Administration), réservée au président. Mots de passe et notes secrètes chiffrés en AES-256-GCM dans la base ; jamais renvoyés dans les listes, ni dans les sauvegardes, ni dans l'audit.
 - Pour afficher un mot de passe, le président retape son mot de passe de connexion ; l'affichage se masque après 30 secondes ; chaque consultation est journalisée.
 - **Clé de chiffrement** : définissez `VAULT_KEY` (longue phrase aléatoire, différente de `SECRET_KEY`) sur Render. Sans elle, la clé est dérivée de `SECRET_KEY`. **Ne changez jamais cette clé** : les accès enregistrés deviendraient illisibles. Conservez-la dans un endroit sûr.
+
+## Reçus de paiement, adhésions et cotisations
+- Menu **Reçus de paiement** (trésorerie ; le président consulte). Éditeur avec aperçu en direct : adhésion d'un nouveau membre, cotisation annuelle, autre paiement. Reçus numérotés sans trou (REC-AAAA-0001…), montant en lettres, impression A5 / « Enregistrer au format PDF » depuis la fenêtre d'impression.
+- **Seule la trésorerie** ajoute un membre (frais d'adhésion, 1 500 FCFA par défaut) et enregistre les cotisations annuelles (5 000 FCFA par défaut, paiement partiel possible, jamais au-delà du reste dû). Chaque reçu crée la recette correspondante dans les finances (verrouillée : on corrige en annulant le reçu).
+- Un reçu n'est jamais modifié ni supprimé : il s'annule avec un motif (mention « ANNULÉ », numéro conservé, recette retirée, président informé).
+- Les tarifs et la ligne de contact imprimée sur les reçus se règlent dans **Mandat & gouvernance**.
+- Les autres rôles gardent la modification de l'identité des membres (nom, téléphone…) mais pas des champs de cotisation. La restauration d'une sauvegarde ne touche ni aux finances ni aux membres.
+
+## Partenaires : photos, sollicitations, contributions liées aux finances
+- **Photo / logo** de chaque partenaire (PNG, JPG, WebP, 2 Mo) : importée à la création, remplaçable ou supprimable ; elle sert de fond à sa carte et à sa fiche, avec une couleur d'identité tirée de l'image.
+- **Sollicitations** : date, motif, montant demandé, réponse (en attente, acceptée, refusée, engagement confirmé), montant promis. « Partiellement payée » et « Entièrement payée » suivent automatiquement les encaissements. Historique complet (envoi, réponses, promesses, paiements, annulations).
+- **Contributions** (trésorerie) : chaque montant réellement reçu, en une ou plusieurs tranches, crée automatiquement une recette dans les finances (catégorie « Contributions partenaires ») avec les références du partenaire et de la sollicitation. Les promesses ne sont jamais comptées en recettes.
+- Une contribution n'est jamais effacée : elle s'**annule** ou se **corrige** avec un motif (conservée dans l'historique, recette ajustée, président informé). Les recettes liées sont verrouillées dans Finances. Un partenaire ayant des contributions ne peut pas être supprimé.
+- L'ancien registre « transactions » des partenaires est en consultation seule (évite la double comptabilisation).

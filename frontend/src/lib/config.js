@@ -1,7 +1,7 @@
 // Structure des modules (identique au serveur app.py : FIELDS)
 // type : t = texte, n = nombre, d = date, x = texte long, tableau = liste de choix
 export const DEF = {
-  membres: ['Membres', [['nom', 'Nom', 't'], ['prenoms', 'Prénoms', 't'], ['promotion', 'Promotion', 't'], ['telephone', 'Téléphone', 't'], ['fonction', 'Fonction', 't'], ['statut', 'Statut', ['Actif', 'Inactif', 'Suspendu', 'Ancien membre']], ['attendu', 'Cotisation attendue (FCFA)', 'n'], ['paye', 'Cotisation payée (FCFA)', 'n']]],
+  membres: ['Membres', [['nom', 'Nom', 't'], ['prenoms', 'Prénoms', 't'], ['promotion', 'Promotion', 't'], ['telephone', 'Téléphone', 't'], ['fonction', 'Fonction', 't'], ['statut', 'Statut', ['Actif', 'Inactif', 'Suspendu', 'Ancien membre']], ['attendu', 'Cotisation attendue (FCFA)', 'n'], ['paye', 'Cotisation payée (FCFA)', 'n'], ['date_adhesion', 'Date d’adhésion', 'd'], ['exercice', 'Exercice de la cotisation', 't']]],
   finances: ['Finances', [['date', 'Date', 'd'], ['type', 'Type', ['Recette', 'Dépense']], ['categorie', 'Catégorie', 't'], ['montant', 'Montant (FCFA)', 'n'], ['libelle', 'Libellé', 't'], ['mode', 'Paiement', ['Espèces', 'Orange Money', 'MTN Money', 'Wave', 'Virement', 'Chèque']]]],
   activites: ['Activités', [['nom', 'Activité', 't'], ['date', 'Date', 'd'], ['lieu', 'Lieu', 't'], ['statut', 'Statut', ['Prévue', 'Confirmée', 'Réalisée', 'Reportée', 'Annulée']], ['presents', 'Présents', 'n']]],
   partenaires: ['Partenaires', [['nom', 'Partenaire / organisation', 't'], ['type', 'Type', ['Institution', 'Entreprise', 'ONG / Association', 'Particulier', 'Autre']], ['contact', 'Personne à contacter', 't'], ['telephone', 'Téléphone', 't'], ['email', 'Email', 't'], ['statut', 'Statut', ['Actif', 'En discussion', 'Terminé', 'Inactif']], ['apport', 'Engagement prévu (FCFA)', 'n']]],
@@ -23,7 +23,7 @@ export const ACCEPT = '.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.txt,.odt,.ods
 
 // Modules masqués selon le rôle (même logique que le serveur)
 export const hidden = (k, role) =>
-  (k === 'finances' && !['president', 'tresorier'].includes(role)) ||
+  (['finances', 'rec'].includes(k) && !['president', 'tresorier'].includes(role)) ||
   (['courriers', 'reunions'].includes(k) && !['president', 'secretaire'].includes(role));
 
 // ---------- utilitaires ----------

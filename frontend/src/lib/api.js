@@ -46,3 +46,14 @@ export async function uploadLogo(file) {
   if (!r.ok) throw new Error(j.error || 'Erreur ' + r.status);
   return j;
 }
+
+export async function putPartnerPhoto(pid, file) {
+  const fd = new FormData();
+  fd.append('file', file);
+  let r;
+  try { r = await fetch(`/api/partners/${pid}/photo`, { method: 'PUT', credentials: 'same-origin', body: fd }); }
+  catch { throw new Error('Serveur injoignable'); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || 'Erreur ' + r.status);
+  return j;
+}
