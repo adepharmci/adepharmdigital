@@ -2,7 +2,7 @@
 // type : t = texte, n = nombre, d = date, x = texte long, tableau = liste de choix
 export const DEF = {
   membres: ['Membres', [['nom', 'Nom', 't'], ['prenoms', 'Prénoms', 't'], ['promotion', 'Promotion', 't'], ['telephone', 'Téléphone', 't'], ['fonction', 'Fonction', 't'], ['statut', 'Statut', ['Actif', 'Inactif', 'Suspendu', 'Ancien membre']], ['attendu', 'Cotisation attendue (FCFA)', 'n'], ['paye', 'Cotisation payée (FCFA)', 'n'], ['date_adhesion', 'Date d’adhésion', 'd'], ['exercice', 'Exercice de la cotisation', 't']]],
-  finances: ['Finances', [['date', 'Date', 'd'], ['type', 'Type', ['Recette', 'Dépense']], ['categorie', 'Catégorie', 't'], ['montant', 'Montant (FCFA)', 'n'], ['libelle', 'Libellé', 't'], ['mode', 'Paiement', ['Espèces', 'Orange Money', 'MTN Money', 'Wave', 'Virement', 'Chèque']]]],
+  finances: ['Finances', [['date', 'Date', 'd'], ['type', 'Type', ['Recette', 'Dépense']], ['categorie', 'Catégorie', 't'], ['montant', 'Montant (FCFA)', 'n'], ['libelle', 'Libellé', 't'], ['mode', 'Paiement', ['Espèces', 'Orange Money', 'MTN Money', 'Wave', 'Virement', 'Chèque']], ['reference', 'Référence (n° de transaction, chèque…)', 't'], ['projet', 'Projet', 'p']]],
   activites: ['Activités', [['nom', 'Activité', 't'], ['date', 'Date', 'd'], ['lieu', 'Lieu', 't'], ['statut', 'Statut', ['Prévue', 'Confirmée', 'Réalisée', 'Reportée', 'Annulée']], ['presents', 'Présents', 'n']]],
   partenaires: ['Partenaires', [['nom', 'Partenaire / organisation', 't'], ['type', 'Type', ['Institution', 'Entreprise', 'ONG / Association', 'Particulier', 'Autre']], ['contact', 'Personne à contacter', 't'], ['telephone', 'Téléphone', 't'], ['email', 'Email', 't'], ['statut', 'Statut', ['Actif', 'En discussion', 'Terminé', 'Inactif']], ['apport', 'Engagement prévu (FCFA)', 'n']]],
   projets: ['Projets', [['nom', 'Projet', 't'], ['responsable', 'Responsable', 't'], ['echeance', 'Échéance', 'd'], ['statut', 'Statut', ['À planifier', 'En cours', 'En attente', 'Terminée', 'Annulée']], ['avancement', 'Avancement (%)', 'n'], ['budget', 'Budget (FCFA)', 'n'], ['lieu', 'Lieu', 't'], ['description', 'Description publique', 'x'], ['image', 'Image (lien https, facultatif)', 't'], ['publie', 'Publié sur le site', ['Non', 'Oui']]]],
@@ -23,7 +23,7 @@ export const ACCEPT = '.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.txt,.odt,.ods
 
 // Modules masqués selon le rôle (même logique que le serveur)
 export const hidden = (k, role) =>
-  (['finances', 'rec'].includes(k) && !['president', 'tresorier'].includes(role)) ||
+  (['finances', 'rec', 'cot', 'rap'].includes(k) && !['president', 'tresorier'].includes(role)) ||
   (['courriers', 'reunions'].includes(k) && !['president', 'secretaire'].includes(role));
 
 // ---------- utilitaires ----------

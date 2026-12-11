@@ -7,6 +7,7 @@
 """
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import mimetypes
@@ -14,15 +15,19 @@ import os
 import re
 import secrets
 import sqlite3
+import struct
 import time
+import urllib.error
+import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from functools import wraps
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
-from flask import Flask, Response, g, jsonify, request, send_from_directory, session
+from flask import Flask, Response, g, has_request_context, jsonify, request, send_from_directory, session
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -38,7 +43,7 @@ FIELDS = {
     "membres": {"nom": "t", "prenoms": "t", "promotion": "t", "telephone": "t",
                 "fonction": "t", "statut": "t", "attendu": "n", "paye": "n", "date_adhesion": "t", "exercice": "t"},
     "finances": {"date": "t", "type": "t", "categorie": "t", "montant": "n",
-                 "libelle": "t", "mode": "t"},
+                 "libelle": "t", "mode": "t", "reference": "t", "projet": "t"},
     "activites": {"nom": "t", "date": "t", "lieu": "t", "statut": "t", "presents": "n"},
     "partenaires": {"nom": "t", "type": "t", "contact": "t", "telephone": "t",
                     "email": "t", "statut": "t", "apport": "n"},
@@ -111,6 +116,8 @@ GOV_DDL = [
        member_id TEXT, payer TEXT NOT NULL, phone TEXT, amount {NUM} NOT NULL, mode TEXT, period TEXT, label TEXT, pay_date TEXT,
        issued_by TEXT, issued_at {BIG}, status TEXT NOT NULL, cancelled_by TEXT, cancelled_at {BIG}, cancel_reason TEXT,
        finance_id TEXT, due_after {NUM}, notes TEXT)""",
+    "CREATE INDEX IF NOT EXISTS rcp_issued_idx ON receipts (issued_at, number)",
+    "CREATE INDEX IF NOT EXISTS rcp_paydate_idx ON receipts (pay_date)",
     "CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value {BIG} NOT NULL)",
     """CREATE TABLE IF NOT EXISTS partner_photos (partner_id TEXT PRIMARY KEY, mime TEXT NOT NULL, b64 TEXT NOT NULL, v TEXT NOT NULL,
        updated_by TEXT, updated_at {BIG})""",
@@ -163,6 +170,7 @@ class GovMixin:
         for u in dict.fromkeys(users):
             c.execute(self.Q("INSERT INTO notifications (id,username,kind,title,body,ref_type,ref_id,created_at) VALUES (?,?,?,?,?,?,?,?)"),
                       (f"{time.time_ns():020d}{uuid.uuid4().hex[:4]}", u, kind, title, body, ref_type, ref_id, now))
+        push_enqueue(users, title)  # alerte sur le téléphone : envoyée seulement si la requête réussit (voir push_flush)
 
     def notify(self, users, kind, title, body="", ref_type="", ref_id="", now=None):
         with self._tx() as c:
@@ -293,6 +301,35 @@ class GovMixin:
 
     def receipt_list(self, limit=500):
         return self._rows("SELECT * FROM receipts ORDER BY issued_at DESC, number DESC LIMIT ?", (limit,))
+
+    def receipt_cotisations(self, member_id=None):
+        """Les reçus de cotisation (valides ET annulés : un reçu annulé garde la trace du tarif de l'époque), du plus ancien au plus récent."""
+        return self._rows("SELECT member_id, period, amount, due_after, pay_date, status FROM receipts "
+                          "WHERE kind='cotisation' AND member_id IS NOT NULL" + (" AND member_id=?" if member_id else "") + " ORDER BY issued_at ASC, number ASC",
+                          (member_id,) if member_id else ())
+
+    def receipt_search(self, kind="", status="", date_from="", date_to="", q="", limit=50, offset=0):
+        """Une page de reçus, filtrés en SQL (plus récents d'abord) + le nombre total qui correspond aux filtres."""
+        where, p = ["1=1"], []
+        for col, op, val in (("kind", "=", kind), ("status", "=", status), ("pay_date", ">=", date_from), ("pay_date", "<=", date_to)):
+            if val:
+                where.append(f"{col}{op}?")
+                p.append(val)
+        if q:
+            like = "%" + q.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            where.append("(LOWER(number) LIKE ? ESCAPE '\\' OR LOWER(payer) LIKE ? ESCAPE '\\' OR LOWER(label) LIKE ? ESCAPE '\\')")
+            p += [like, like, like]
+        w = " AND ".join(where)
+        total = int(self._one(f"SELECT COUNT(*) AS n FROM receipts WHERE {w}", tuple(p))["n"])
+        rows = self._rows(f"SELECT * FROM receipts WHERE {w} ORDER BY issued_at DESC, number DESC LIMIT ? OFFSET ?", tuple(p) + (int(limit), int(offset)))
+        return rows, total
+
+    def receipt_totals(self, year):
+        """Totaux sur TOUS les reçus (jamais sur une page) : encaissé de l'année par nature, et nombre de reçus par nature et statut."""
+        paid = self._rows("SELECT kind, COUNT(*) AS n, COALESCE(SUM(amount), 0) AS total FROM receipts WHERE status='valide' AND pay_date>=? AND pay_date<=? GROUP BY kind",
+                          (f"{year}-01-01", f"{year}-12-31"))
+        every = self._rows("SELECT kind, status, COUNT(*) AS n FROM receipts GROUP BY kind, status")
+        return paid, every
 
     def receipt_get(self, rid):
         return self._one("SELECT * FROM receipts WHERE id=?", (rid,))
@@ -614,6 +651,10 @@ class SqliteStore(GovMixin):
             return [(r["collection"], r["id"], json.loads(r["data"]))
                     for r in c.execute("SELECT collection, id, data FROM records ORDER BY seq")]
 
+    def col(self, collection):
+        with self._c() as c:
+            return [(r["id"], json.loads(r["data"])) for r in c.execute("SELECT id, data FROM records WHERE collection=? ORDER BY seq", (collection,))]
+
     def add(self, col, rid, data, by):
         with self._c() as c:
             c.execute("INSERT INTO records (collection,id,data,updated_by) VALUES (?,?,?,?)",
@@ -687,14 +728,6 @@ class SqliteStore(GovMixin):
         with self._c() as c:
             return [dict(r) for r in c.execute(
                 "SELECT id, at, username, action, target, detail FROM audit ORDER BY id DESC LIMIT ?", (limit,))]
-
-    def audit_delete(self, aid):
-        with self._c() as c:
-            return c.execute("DELETE FROM audit WHERE id=?", (aid,)).rowcount > 0
-
-    def audit_clear(self):
-        with self._c() as c:
-            return c.execute("DELETE FROM audit").rowcount
 
     # --- sessions (côté serveur : révocables)
     def session_create(self, sid, name, now):
@@ -844,6 +877,10 @@ class PgStore(GovMixin):
             return [(r["collection"], r["id"], r["data"])
                     for r in c.execute("SELECT collection, id, data FROM records ORDER BY seq")]
 
+    def col(self, collection):
+        with self.pool.connection() as c:
+            return [(r["id"], r["data"]) for r in c.execute("SELECT id, data FROM records WHERE collection=%s ORDER BY seq", (collection,))]
+
     def add(self, col, rid, data, by):
         with self.pool.connection() as c:
             c.execute("INSERT INTO records (collection,id,data,updated_by) VALUES (%s,%s,%s,%s)",
@@ -918,14 +955,6 @@ class PgStore(GovMixin):
             return c.execute(
                 "SELECT id, at, username, action, target, detail FROM audit ORDER BY id DESC LIMIT %s",
                 (limit,)).fetchall()
-
-    def audit_delete(self, aid):
-        with self.pool.connection() as c:
-            return c.execute("DELETE FROM audit WHERE id=%s RETURNING id", (aid,)).fetchone() is not None
-
-    def audit_clear(self):
-        with self.pool.connection() as c:
-            return c.execute("DELETE FROM audit").rowcount
 
     # --- sessions (côté serveur : révocables)
     def session_create(self, sid, name, now):
@@ -1002,6 +1031,16 @@ ADMIN_PW = os.environ.get("ADMIN_PASSWORD") or ("admin1234" if LOCAL else None)
 store.init(ADMIN_NAME, generate_password_hash(ADMIN_PW) if ADMIN_PW else None)
 store.gov_init()
 
+_reset2fa = os.environ.get("RESET_2FA_USER", "").strip().lower()
+if _reset2fa:  # procédure d'urgence (voir RESTAURATION.md) : à retirer des variables juste après la reconnexion
+    store.delete("config", "2fa:" + _reset2fa)
+    store.sessions_revoke(_reset2fa)
+    try:
+        store.audit_add(_reset2fa, "Double authentification réinitialisée (procédure d'urgence)", _reset2fa, "variable RESET_2FA_USER")
+    except Exception:
+        pass
+    logging.getLogger("adepharm").warning("RESET_2FA_USER=%s : double authentification réinitialisée. RETIREZ cette variable.", _reset2fa)
+
 app = Flask(__name__, static_folder="static", static_url_path="/static")
 app.config.update(
     SECRET_KEY=secret_key(),
@@ -1062,9 +1101,12 @@ def need(role):
                 raise ApiError("Non connecté", 401)
             if RANK[row["role"]] < RANK[role]:
                 raise ApiError("Droits insuffisants", 403)
+            if REQUIRE_2FA and row["role"] in TWOFA_ROLES and f.__name__ not in TWOFA_OPEN and not twofa_enabled(row["username"]):
+                raise ApiError("Double authentification obligatoire pour votre rôle : activez-la pour continuer.", 403, {"need_2fa_setup": True})
             g.sid = session["sid"]
             g.user = {"username": row["username"], "role": row["role"], "display_name": row["display_name"] or ""}
             return f(*a, **k)
+        wrapper._min_role = role  # lisible par les tests : la matrice « route × rôle » est vérifiée automatiquement
         return wrapper
     return deco
 
@@ -1108,6 +1150,418 @@ def client_ip():
     return (request.remote_addr or "?")[:64]
 
 
+# ================================================================== double authentification (TOTP, RFC 6238)
+# Application d'authentification (Google Authenticator, Microsoft Authenticator, Aegis, FreeOTP…) : code à 6 chiffres, 30 s.
+# Le secret est chiffré (AES-256-GCM, même clé que le coffre). 8 codes de secours à usage unique, conservés hachés.
+TWOFA_ROLES = ("president", "tresorier")
+REQUIRE_2FA = os.environ.get("REQUIRE_2FA", "0") == "1"  # 1 = obligatoire pour le président et le trésorier
+TWOFA_OPEN = {"me", "twofa_status", "twofa_setup", "twofa_enable"}  # accessibles même quand elle est exigée mais pas encore activée
+BACKUP_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # sans I, L, O, 0, 1 (lisibles à la main)
+
+
+def totp_at(secret_b32, step):
+    mac = hmac.new(base64.b32decode(secret_b32), struct.pack(">Q", step), hashlib.sha1).digest()
+    o = mac[-1] & 15
+    return f"{(struct.unpack('>I', mac[o:o + 4])[0] & 0x7fffffff) % 10**6:06d}"
+
+
+def twofa_key(name):
+    return "2fa:" + name
+
+
+def twofa_get(name):
+    return store.get("config", twofa_key(name))
+
+
+def twofa_save(name, rec):
+    (store.update if store.get("config", twofa_key(name)) else store.add)("config", twofa_key(name), rec, name)
+
+
+def twofa_enabled(name):
+    rec = twofa_get(name)
+    return bool(rec and rec.get("enabled"))
+
+
+def twofa_verify_totp(name, rec, code):
+    """Accepte le code courant ±30 s ; un code déjà utilisé (ou plus ancien) est refusé : pas de rejeu."""
+    secret = vault_open(rec["secret"], twofa_key(name), "totp")
+    now_step, last, found = int(time.time() // 30), int(rec.get("last_step", 0)), None
+    for off in (0, -1, 1):
+        step = now_step + off
+        if hmac.compare_digest(totp_at(secret, step), code) and step > last and found is None:
+            found = step
+    if found is None:
+        return False
+    rec["last_step"] = found
+    twofa_save(name, rec)
+    return True
+
+
+def twofa_use_backup(name, rec, code):
+    code = code.upper()
+    for i, h in enumerate(rec.get("backup", [])):
+        if check_password_hash(h, code):
+            rec["backup"] = rec["backup"][:i] + rec["backup"][i + 1:]
+            twofa_save(name, rec)
+            audit("Code de secours utilisé", name, f"{len(rec['backup'])} restant(s)", by=name)
+            return True
+    return False
+
+
+def twofa_check(name, rec, raw):
+    c = str(raw or "").replace(" ", "").replace("-", "")
+    if c.isdigit() and len(c) == 6:
+        return twofa_verify_totp(name, rec, c)
+    return len(c) == 10 and twofa_use_backup(name, rec, c)
+
+
+def new_backup_codes():
+    codes = ["".join(secrets.choice(BACKUP_ALPHABET) for _ in range(5)) + "-" + "".join(secrets.choice(BACKUP_ALPHABET) for _ in range(5))
+             for _ in range(8)]
+    return codes, [generate_password_hash(c.replace("-", "")) for c in codes]
+
+
+def throttle():
+    """Même limite que la connexion : 5 erreurs par 15 minutes (adresse + compte)."""
+    n, _ = store.fail_stat(int(time.time()) - LOGIN_WINDOW, client_ip(), g.user["username"])
+    if n >= LOGIN_MAX_USER_IP:
+        raise ApiError("Trop de tentatives. Réessayez dans quelques minutes.", 429)
+
+
+def throttle_fail():
+    store.fail_add(client_ip(), g.user["username"], int(time.time()))
+
+
+def reauth(d):
+    """Action sensible : on redemande le mot de passe de connexion."""
+    throttle()
+    if not check_password_hash(store.user(g.user["username"])["password_hash"], str(d.get("password", ""))):
+        throttle_fail()
+        raise ApiError("Mot de passe incorrect.", 403)
+
+
+@app.get("/api/2fa")
+@need("lecteur")
+def twofa_status():
+    rec = twofa_get(g.user["username"]) or {}
+    on = bool(rec.get("enabled"))
+    return jsonify(enabled=on, codes_left=len(rec.get("backup", [])) if on else 0,
+                   concerned=g.user["role"] in TWOFA_ROLES, required=REQUIRE_2FA and g.user["role"] in TWOFA_ROLES)
+
+
+@app.post("/api/2fa/setup")
+@need("lecteur")
+def twofa_setup():
+    name = g.user["username"]
+    reauth(body())
+    if twofa_enabled(name):
+        raise ApiError("La double authentification est déjà active. Désactivez-la d'abord pour la reconfigurer.", 409)
+    secret = base64.b32encode(os.urandom(20)).decode()  # 160 bits
+    twofa_save(name, {"enabled": False, "secret": vault_seal(secret, twofa_key(name), "totp"), "last_step": 0, "backup": []})
+    uri = f"otpauth://totp/{quote('ADEPHARM:' + name, safe=':')}?secret={secret}&issuer=ADEPHARM&algorithm=SHA1&digits=6&period=30"
+    return jsonify(secret=" ".join(secret[i:i + 4] for i in range(0, len(secret), 4)), uri=uri)
+
+
+@app.post("/api/2fa/enable")
+@need("lecteur")
+def twofa_enable():
+    name, d = g.user["username"], body()
+    rec = twofa_get(name)
+    if not rec or not rec.get("secret") or rec.get("enabled"):
+        raise ApiError("Aucune activation en cours : recommencez depuis le début.", 409)
+    throttle()
+    code = str(d.get("code", "")).replace(" ", "")
+    if not (code.isdigit() and len(code) == 6 and twofa_verify_totp(name, rec, code)):
+        throttle_fail()
+        raise ApiError("Code incorrect. Vérifiez que l'heure de votre téléphone est automatique, puis réessayez avec le code affiché maintenant.", 400)
+    codes, hashes = new_backup_codes()
+    rec.update(enabled=True, backup=hashes)
+    twofa_save(name, rec)
+    store.sessions_revoke(name, keep=g.sid)  # les autres appareils devront se reconnecter avec un code
+    audit("Double authentification activée", name)
+    return jsonify(ok=True, codes=codes)
+
+
+@app.post("/api/2fa/codes")
+@need("lecteur")
+def twofa_new_codes():
+    name, d = g.user["username"], body()
+    rec = twofa_get(name)
+    if not rec or not rec.get("enabled"):
+        raise ApiError("La double authentification n'est pas active.", 409)
+    reauth(d)
+    code = str(d.get("code", "")).replace(" ", "")
+    if not (code.isdigit() and len(code) == 6 and twofa_verify_totp(name, rec, code)):
+        throttle_fail()
+        raise ApiError("Code incorrect ou déjà utilisé : attendez le code suivant (30 s).", 400)
+    codes, hashes = new_backup_codes()
+    rec["backup"] = hashes
+    twofa_save(name, rec)
+    audit("Codes de secours régénérés", name)
+    return jsonify(ok=True, codes=codes)
+
+
+@app.post("/api/2fa/disable")
+@need("lecteur")
+def twofa_disable():
+    name, d = g.user["username"], body()
+    if REQUIRE_2FA and g.user["role"] in TWOFA_ROLES:
+        raise ApiError("La double authentification est obligatoire pour votre rôle : elle ne peut pas être désactivée.", 403)
+    rec = twofa_get(name)
+    if not rec:
+        return jsonify(ok=True)
+    reauth(d)
+    if rec.get("enabled") and not twofa_check(name, rec, d.get("code")):
+        throttle_fail()
+        raise ApiError("Code incorrect ou déjà utilisé.", 400)
+    store.delete("config", twofa_key(name))
+    store.sessions_revoke(name, keep=g.sid)
+    audit("Double authentification désactivée", name)
+    return jsonify(ok=True)
+
+
+@app.post("/api/users/<name>/2fa/reset")
+@need("president")
+def twofa_reset_user(name):
+    """Téléphone perdu : le président réinitialise la double authentification d'un autre compte (il la réactivera à sa prochaine connexion)."""
+    if name == g.user["username"]:
+        raise ApiError("Pour votre propre compte, utilisez un code de secours. Si vous les avez perdus, voir RESTAURATION.md (procédure d'urgence).", 400)
+    if not store.user(name):
+        raise ApiError("Utilisateur introuvable", 404)
+    reauth(body())
+    store.delete("config", twofa_key(name))
+    store.sessions_revoke(name)
+    audit("Double authentification réinitialisée", name)
+    return jsonify(ok=True)
+
+
+# ================================================================== alertes sur le téléphone (Web Push : RFC 8030, 8291, 8292)
+# Une alerte s'affiche sur le téléphone même application fermée. Elle ne contient QUE le titre (jamais de montant :
+# un écran verrouillé se lit par-dessus l'épaule). Le détail se lit dans l'application, après connexion.
+PUSH_ENABLED = os.environ.get("PUSH_ENABLED", "1") == "1"
+VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", "mailto:admin@example.org")  # contact exigé par les services de notification
+PUSH_HOSTS = ("fcm.googleapis.com", "push.services.mozilla.com", "push.apple.com", "notify.windows.com")  # Chrome/Android, Firefox, Safari, Edge
+PUSH_MAX_DEVICES = 5
+_push_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="push")
+_push_test_at = {}
+_vapid = None
+
+
+def b64u(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def unb64u(txt):
+    return base64.urlsafe_b64decode(txt + "=" * (-len(txt) % 4))
+
+
+def vapid_keys():
+    """Identité du serveur auprès des services de notification : créée au premier usage, gardée en base (chiffrée), donc sauvegardée avec elle."""
+    global _vapid
+    if _vapid:
+        return _vapid
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    for _ in range(2):  # 2e tour : un autre processus a créé la clé en même temps
+        rec = store.get("config", "vapid")
+        if rec:
+            priv = ec.derive_private_key(int.from_bytes(unb64u(vault_open(rec["priv"], "vapid", "key")), "big"), ec.SECP256R1())
+            break
+        priv = ec.generate_private_key(ec.SECP256R1())
+        try:
+            store.add("config", "vapid", {"priv": vault_seal(b64u(priv.private_numbers().private_value.to_bytes(32, "big")), "vapid", "key")}, "system")
+            break
+        except Exception:
+            continue
+    pub = priv.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+    _vapid = (priv, b64u(pub))
+    return _vapid
+
+
+def webpush_encrypt(payload, ua_public_b64u, auth_b64u, as_priv=None, salt=None):
+    """Chiffrement du message pour un appareil (RFC 8291, aes128gcm). Seul le téléphone destinataire peut le lire."""
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    ua_pub_raw, auth = unb64u(ua_public_b64u), unb64u(auth_b64u)
+    ua_pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), ua_pub_raw)
+    as_priv = as_priv or ec.generate_private_key(ec.SECP256R1())
+    as_pub_raw = as_priv.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+    salt = salt or os.urandom(16)
+    shared = as_priv.exchange(ec.ECDH(), ua_pub)
+    ikm = HKDF(algorithm=hashes.SHA256(), length=32, salt=auth, info=b"WebPush: info\x00" + ua_pub_raw + as_pub_raw).derive(shared)
+    cek = HKDF(algorithm=hashes.SHA256(), length=16, salt=salt, info=b"Content-Encoding: aes128gcm\x00").derive(ikm)
+    nonce = HKDF(algorithm=hashes.SHA256(), length=12, salt=salt, info=b"Content-Encoding: nonce\x00").derive(ikm)
+    cipher = AESGCM(cek).encrypt(nonce, payload + b"\x02", None)  # 0x02 = dernier (et seul) bloc
+    return salt + struct.pack(">IB", 4096, len(as_pub_raw)) + as_pub_raw + cipher
+
+
+def vapid_authorization(endpoint):
+    """Preuve (JWT signé ES256, RFC 8292) que l'envoi vient bien de ce serveur."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    u = urlsplit(endpoint)
+    j = lambda o: b64u(json.dumps(o, separators=(",", ":")).encode())
+    unsigned = f'{j({"typ": "JWT", "alg": "ES256"})}.{j({"aud": f"{u.scheme}://{u.netloc}", "exp": int(time.time()) + 12 * 3600, "sub": VAPID_SUBJECT})}'
+    priv, pub = vapid_keys()
+    r, s_ = decode_dss_signature(priv.sign(unsigned.encode(), ec.ECDSA(hashes.SHA256())))
+    return f"vapid t={unsigned}.{b64u(r.to_bytes(32, 'big') + s_.to_bytes(32, 'big'))}, k={pub}"
+
+
+def push_endpoint_ok(endpoint):
+    """Le serveur n'envoie qu'aux vrais services de notification (https) : un compte ne peut pas lui faire appeler une adresse interne."""
+    try:
+        u = urlsplit(str(endpoint))
+        host = (u.hostname or "").lower()
+        if len(str(endpoint)) > 600 or u.username or u.password:
+            return False
+        if LOCAL and u.scheme == "http" and host in ("127.0.0.1", "localhost"):  # essais sur l'ordinateur uniquement
+            return True
+        return u.scheme == "https" and u.port in (None, 443) and any(host == h or host.endswith("." + h) for h in PUSH_HOSTS)
+    except ValueError:
+        return False
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def push_send_one(sub, payload):
+    """Renvoie le code HTTP du service de notification (404 / 410 = appareil désinscrit), ou None en cas d'échec réseau."""
+    if not push_endpoint_ok(sub.get("endpoint")):
+        return 400
+    try:
+        req = urllib.request.Request(sub["endpoint"], data=webpush_encrypt(payload, sub["p256dh"], sub["auth"]), method="POST", headers={
+            "Content-Encoding": "aes128gcm", "Content-Type": "application/octet-stream", "TTL": "86400", "Urgency": "high",
+            "Authorization": vapid_authorization(sub["endpoint"])})
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=8) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        logging.getLogger("adepharm").warning("push: envoi impossible", exc_info=True)
+        return None
+
+
+def push_user(username, title):
+    """Envoie à tous les appareils d'un compte ; retire ceux que le service signale comme désinscrits. Renvoie (envoyés, échecs)."""
+    key = "push:" + username
+    rec = store.get("config", key)
+    if not rec or not rec.get("subs"):
+        return 0, 0
+    payload = json.dumps({"title": str(title)[:120], "body": "Touchez pour ouvrir ADEPHARM.", "url": "/"}, ensure_ascii=False).encode()
+    keep, ok, ko = [], 0, 0
+    for sub in rec["subs"]:
+        code = push_send_one(sub, payload)
+        if code in (404, 410):
+            continue  # appareil désinscrit : on l'oublie
+        keep.append(sub)
+        if code is not None and 200 <= code < 300:
+            ok += 1
+        else:
+            ko += 1
+    if len(keep) != len(rec["subs"]):
+        store.update("config", key, {**rec, "subs": keep}, username)
+    return ok, ko
+
+
+def _push_job(items):
+    for u, title in items:
+        try:
+            push_user(u, title)
+        except Exception:
+            logging.getLogger("adepharm").warning("push: échec pour %s", u, exc_info=True)
+
+
+def push_enqueue(users, title):
+    """Appelé par _notify, au milieu d'une transaction : on note seulement qui prévenir. L'envoi a lieu après la réponse (push_flush)."""
+    if not PUSH_ENABLED:
+        return
+    items = [(u, title) for u in dict.fromkeys(users)]
+    if has_request_context():
+        g.setdefault("_push", []).extend(items)
+    else:
+        _push_pool.submit(_push_job, items)
+
+
+@app.after_request
+def push_flush(resp):
+    items = g.pop("_push", None) if has_request_context() else None
+    if items and resp.status_code < 400:  # une opération refusée ou annulée n'alerte personne
+        _push_pool.submit(_push_job, list(dict.fromkeys(items)))
+    return resp
+
+
+def push_available():
+    if not PUSH_ENABLED:
+        return None
+    try:
+        return vapid_keys()[1]
+    except Exception:
+        logging.getLogger("adepharm").warning("push: clés indisponibles (VAULT_KEY / SECRET_KEY modifiée ?)", exc_info=True)
+        return None
+
+
+@app.get("/api/push")
+@need("lecteur")
+def push_status():
+    key = push_available()
+    rec = store.get("config", "push:" + g.user["username"]) or {}
+    return jsonify(available=bool(key), public_key=key or "", devices=len(rec.get("subs", [])))
+
+
+@app.post("/api/push/subscribe")
+@need("lecteur")
+def push_subscribe():
+    d, name = body(), g.user["username"]
+    keys = d.get("keys") if isinstance(d.get("keys"), dict) else {}
+    ep, p256, auth = str(d.get("endpoint", "")), str(keys.get("p256dh", "")), str(keys.get("auth", ""))
+    if not push_available():
+        raise ApiError("Les alertes sur téléphone sont indisponibles sur ce serveur.", 503)
+    if not push_endpoint_ok(ep):
+        raise ApiError("Service de notification non reconnu.", 400)
+    try:
+        if len(unb64u(p256)) != 65 or len(unb64u(auth)) != 16:
+            raise ValueError
+    except ValueError:
+        raise ApiError("Clés d'abonnement invalides.", 400)
+    rec = store.get("config", "push:" + name) or {"subs": []}
+    subs = [x for x in rec["subs"] if x["endpoint"] != ep]  # même appareil : on remplace
+    subs.append({"endpoint": ep, "p256dh": p256, "auth": auth, "at": int(time.time())})
+    subs = subs[-PUSH_MAX_DEVICES:]  # au plus 5 appareils par compte : les plus anciens sont retirés
+    (store.update if store.get("config", "push:" + name) else store.add)("config", "push:" + name, {"subs": subs}, name)
+    audit("Alertes téléphone activées", name, f"{len(subs)} appareil(s)")
+    return jsonify(ok=True, devices=len(subs))
+
+
+@app.post("/api/push/unsubscribe")
+@need("lecteur")
+def push_unsubscribe():
+    name, ep = g.user["username"], str(body().get("endpoint", ""))
+    rec = store.get("config", "push:" + name)
+    if rec:
+        subs = [x for x in rec["subs"] if x["endpoint"] != ep]
+        store.update("config", "push:" + name, {"subs": subs}, name)
+        audit("Alertes téléphone désactivées", name, f"{len(subs)} appareil(s) restant(s)")
+    return jsonify(ok=True)
+
+
+@app.post("/api/push/test")
+@need("lecteur")
+def push_test():
+    name, now = g.user["username"], time.time()
+    if now - _push_test_at.get(name, 0) < 20:
+        raise ApiError("Patientez quelques secondes avant un nouvel essai.", 429)
+    if not push_available():
+        raise ApiError("Les alertes sur téléphone sont indisponibles sur ce serveur.", 503)
+    _push_test_at[name] = now
+    ok, ko = push_user(name, "Essai : les alertes ADEPHARM fonctionnent")
+    return jsonify(sent=ok, failed=ko)
+
+
 @app.post("/api/login")
 def login():
     d = body()
@@ -1129,6 +1583,17 @@ def login():
             if n_user + 1 >= LOGIN_MAX_USER_IP:
                 audit("Verrouillage temporaire (trop d'essais)", name, f"IP {ip}", by=name)
         raise ApiError("Identifiant ou mot de passe incorrect.", 401)
+    tf = twofa_get(u["username"])
+    if tf and tf.get("enabled"):  # mot de passe juste : le code est exigé (aucune session n'est créée avant)
+        code = str(d.get("code", "")).strip()
+        if not code:
+            return jsonify(need_2fa=True)
+        if not twofa_check(u["username"], tf, code):
+            store.fail_add(ip, name, now)  # les mauvais codes comptent dans la limite de 5 essais
+            audit("Code de double authentification refusé", by=name, detail=f"IP {ip}")
+            if n_user + 1 >= LOGIN_MAX_USER_IP:
+                audit("Verrouillage temporaire (trop d'essais)", name, f"IP {ip}", by=name)
+            raise ApiError("Code incorrect ou expiré.", 401)
     store.fail_clear(ip, name)
     store.sessions_purge(now - SESSION_ABS, now - SESSION_IDLE)
     session.clear()
@@ -1160,7 +1625,9 @@ def user_payload(row):
     dele = store.deleg_active(now, row["username"]) if role not in ("president", "tresorier") else []
     return {"username": row["username"], "role": role, "display_name": row.get("display_name") or "",
             "decider": role == "president" or bool(dele), "delegation_until": max((d["ends_at"] for d in dele), default=None),
-            "finance_write": can_write_finances(role)}
+            "finance_write": can_write_finances(role),
+            "twofa": twofa_enabled(row["username"]),
+            "twofa_missing": REQUIRE_2FA and role in TWOFA_ROLES and not twofa_enabled(row["username"])}
 
 
 @app.get("/api/me")
@@ -1196,10 +1663,15 @@ def clean(col, d, strict=False):
                 v = float(v or 0)
                 v = int(v) if v == int(v) else v
             except (TypeError, ValueError, OverflowError):
+                if strict:  # « 4OO000 » (lettre O) ne doit pas devenir 0 en silence
+                    raise ApiError(f"Valeur invalide pour « {k} » : un nombre est attendu.")
                 v = 0
         else:
             v = str(v if v is not None else "")[: 2000 if k in ("description", "ordre") else 500]
         out[k] = v
+    if col == "finances":
+        out["reference"] = " ".join(out["reference"].split())[:60]  # n° de transaction (Mobile Money, chèque…) : espaces nets, 60 caractères
+        out["projet"] = out["projet"].strip()[:40]  # identifiant du projet rattaché (vide = aucun)
     if col == "projets":
         out["avancement"] = max(0, min(100, out["avancement"]))
         img = out["image"].strip()
@@ -1245,6 +1717,12 @@ def fcfa(n):
     return f"{int(n):,}".replace(",", " ") + " FCFA"
 
 
+def require_finance_writer():
+    """Seul le trésorier écrit en trésorerie (le président tant qu'il n'y en a pas) : ce contrôle passe AVANT tout autre message."""
+    if not can_write_finances(g.user["role"]):
+        raise ApiError("La trésorerie est tenue par le trésorier. Le président la supervise : il consulte et valide, sans la modifier.", 403)
+
+
 def finance_guard(action, data, old=None, rid=""):
     """Contrôle côté serveur : qui peut écrire dans la trésorerie, et quand la validation du président est obligatoire."""
     role = g.user["role"]
@@ -1254,8 +1732,7 @@ def finance_guard(action, data, old=None, rid=""):
     if action in ("update", "delete") and old and old.get("_recu"):
         raise ApiError(f"Cette recette provient du reçu {old['_recu']} : annulez le reçu (menu « Reçus de paiement ») pour la corriger.",
                        409, {"locked_receipt": old["_recu"]})
-    if not can_write_finances(role):
-        raise ApiError("La trésorerie est tenue par le trésorier. Le président la supervise : il consulte et valide, sans la modifier.", 403)
+    require_finance_writer()
     if role != "tresorier":
         return
     st, locked = gov(), bool(old and old.get("_val"))
@@ -1269,6 +1746,169 @@ def finance_guard(action, data, old=None, rid=""):
     if action == "delete" and locked and st["rule_annul"]:
         raise ApiError("Cette opération a été validée par le président : son annulation passe par une demande de validation.",
                        409, {"needs_validation": "annulation", "target": rid})
+
+
+def check_finance_links(data, rid=""):
+    """Projet rattaché : il doit exister. Référence de transaction : une seule écriture par référence (rapprochement, anti-doublon)."""
+    if data.get("projet") and store.get("projets", data["projet"]) is None:
+        raise ApiError("Projet introuvable (supprimé par un autre utilisateur ?).", 404)
+    ref = (data.get("reference") or "").lower()
+    if ref:
+        for fid, f in store.col("finances"):
+            if fid != rid and (f.get("reference") or "").lower() == ref:
+                raise ApiError(f"Cette référence est déjà enregistrée (opération du {f.get('date') or '?'} : {fcfa(f.get('montant') or 0)}). "
+                               f"Vérifiez qu'il ne s'agit pas d'un doublon ; sinon ajoutez un suffixe (ex. {data['reference']}-2).",
+                               409, {"duplicate_reference": fid})
+
+
+def _num(v):
+    try:
+        v = float(v or 0)
+        return int(v) if v == int(v) else v
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def budget_report(projets, finances):
+    """Budget prévu, dépensé et reste par projet, à partir des écritures de trésorerie rattachées. Fonction pure (testée seule)."""
+    agg = {}
+    for _, f in finances:
+        a = agg.setdefault((f.get("projet") or "").strip(), {"depense": 0, "recette": 0, "nb": 0, "nb_dep": 0})
+        a["nb"] += 1
+        if f.get("type") == "Dépense":
+            a["depense"] += _num(f.get("montant"))
+            a["nb_dep"] += 1
+        elif f.get("type") == "Recette":
+            a["recette"] += _num(f.get("montant"))
+    items, known = [], set()
+    for pid, p in projets:
+        known.add(pid)
+        a, budget = agg.get(pid, {"depense": 0, "recette": 0, "nb": 0, "nb_dep": 0}), _num(p.get("budget"))
+        items.append({"id": pid, "nom": p.get("nom", ""), "statut": p.get("statut", ""), "budget": budget, "depense": a["depense"], "recette": a["recette"],
+                      "nb": a["nb"], "reste": budget - a["depense"], "pct": round(100 * a["depense"] / budget) if budget > 0 else None,
+                      "depasse": budget > 0 and a["depense"] > budget})
+    none = agg.get("", {"depense": 0, "nb_dep": 0})
+    lost = [a for k, a in agg.items() if k and k not in known]  # rattachées à un projet qui n'existe plus (restauration, suppression)
+    return {"items": items,
+            "sans_projet": {"depense": none["depense"], "nb": none["nb_dep"]},
+            "inconnu": {"depense": sum(a["depense"] for a in lost), "nb": sum(a["nb"] for a in lost)},
+            "totaux": {"budget": sum(i["budget"] for i in items), "depense": sum(i["depense"] for i in items)}}
+
+
+# ---------------------------------------------------------------- rapports Excel et PDF (voir reports.py)
+REPORT_FORMATS = ("pdf", "xlsx")
+
+
+def reports_lib():
+    try:
+        import reports
+        return reports
+    except ImportError:
+        raise ApiError("Les rapports ne sont pas disponibles sur ce serveur (bibliothèques openpyxl / reportlab manquantes).", 503)
+
+
+def reports_access():
+    if g.user["role"] not in ("president", "tresorier"):
+        raise ApiError("Droits insuffisants", 403)
+
+
+def report_format():
+    f = (request.args.get("format") or "pdf").lower()
+    if f not in REPORT_FORMATS:
+        raise ApiError("Format invalide (pdf ou xlsx).")
+    return f
+
+
+def report_meta():
+    """Informations d'en-tête et de signature : bureau en fonction et coordonnées de l'association."""
+    m, names = store.mandate_active(), names_map()
+    return {"generated_txt": datetime.now(timezone.utc).strftime("%d/%m/%Y à %H:%M UTC"), "contact": gov()["org_contact"],
+            "mandate": f"{m['reference']} ({m['start_date'] or '?'} au {m['end_date'] or '?'})" if m else "",
+            "president": names.get(m["president"], m["president"]) if m else "", "treasurer": names.get(m["treasurer"], m["treasurer"]) if m else ""}
+
+
+def report_logo():
+    try:
+        rec = store.get("config", "logo")
+        if rec:
+            return base64.b64decode(rec["b64"])
+        with open(os.path.join(app.static_folder, "logo.jpg"), "rb") as f:
+            return f.read()
+    except Exception:
+        return None  # pas de logo : le rapport reste valable
+
+
+def finance_entries():
+    return [{"id": fid, **data} for fid, data in store.col("finances")]
+
+
+def send_report(lib, doc, fmt, what, detail):
+    data, mime, name = lib.render(doc, fmt, report_logo() if fmt == "pdf" else None)
+    audit("Rapport exporté", what, f"{detail} · {fmt.upper()}")
+    resp = Response(data, mimetype=mime)
+    resp.headers["Content-Disposition"] = f'attachment; filename="adepharm-{name}"'  # nom fabriqué par slug() : caractères sûrs uniquement
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.get("/api/reports/tresorerie")
+@need("lecteur")
+def report_tresorerie():
+    """État de trésorerie sur une période : solde d'ouverture, journal, synthèses par catégorie, mode de paiement et projet."""
+    reports_access()
+    fmt, lib = report_format(), reports_lib()
+    d1, d2 = parse_date(request.args.get("from"), "Date de début"), parse_date(request.args.get("to"), "Date de fin")
+    if d2 < d1:
+        raise ApiError("La date de fin précède la date de début.")
+    if (d2 - d1).days > 366 * 5:
+        raise ApiError("Période trop longue (5 ans au maximum).")
+    doc = lib.tresorerie(finance_entries(), store.col("projets"), d1, d2, report_meta())
+    return send_report(lib, doc, fmt, "Trésorerie", f"{d1.isoformat()} au {d2.isoformat()}")
+
+
+@app.get("/api/reports/annuel")
+@need("lecteur")
+def report_annuel():
+    """Rapport financier d'un exercice (année civile), pour l'assemblée générale."""
+    reports_access()
+    fmt, lib = report_format(), reports_lib()
+    try:
+        year = int(request.args.get("annee", ""))
+    except ValueError:
+        raise ApiError("Année invalide.")
+    if not 2000 <= year <= 2100:
+        raise ApiError("Année invalide.")
+    cur, st, receipts = current_exercice(), gov(), store.receipt_cotisations()
+    cot = cotisation_report(store.col("membres"), receipts, st["cotisation_fee"], str(year), cur, store.get("config", "relances:" + str(year)) or {})["totals"]
+    if str(year) != cur and not any(r["period"] == str(year) for r in receipts):
+        cot = None  # année passée sans aucun paiement enregistré : afficher des « impayés » serait trompeur
+    ctb = [c for c in store.ctb_list() if c["status"] == "valide" and str(c["received_date"] or "").startswith(str(year))]
+    pnames = {pid: p.get("nom", "") for pid, p in store.col("partenaires")}
+    doc = lib.annuel(finance_entries(), store.col("projets"), year, cot, [{"partner_id": c["partner_id"], "amount": c["amount"]} for c in ctb], pnames, report_meta())
+    return send_report(lib, doc, fmt, "Rapport annuel", str(year))
+
+
+@app.get("/api/reports/partenaire/<pid>")
+@need("lecteur")
+def report_partenaire(pid):
+    """Situation d'un partenaire : sollicitations, promesses, sommes encaissées."""
+    reports_access()
+    fmt, lib = report_format(), reports_lib()
+    partner = store.get("partenaires", pid)
+    if partner is None:
+        raise ApiError("Partenaire introuvable.", 404)
+    names = names_map()
+    doc = lib.partenaire(partner, [sol_out(r, names) for r in store.sol_list(pid)], [ctb_out(r, names) for r in store.ctb_list(pid)], SOL_STATUS, report_meta())
+    return send_report(lib, doc, fmt, "Partenaire", partner.get("nom", pid))
+
+
+@app.get("/api/projets/budget")
+@need("lecteur")
+def projets_budget():
+    """Suivi budgétaire des projets : réservé à la trésorerie et au président, comme les finances elles-mêmes."""
+    if g.user["role"] not in ("president", "tresorier"):
+        raise ApiError("Droits insuffisants", 403)
+    return no_store(jsonify(budget_report(store.col("projets"), store.col("finances"))))
 
 
 def treasury_alert(data, rid):
@@ -1326,6 +1966,8 @@ def create(col):
     if col == "projets" and g.user["role"] != "president":
         data["publie"] = "Non"  # seul l'administrateur publie
     if col == "finances":
+        require_finance_writer()
+        check_finance_links(data)
         finance_guard("create", data)
     store.add(col, rid, data, g.user["username"])
     audit("Création", col, label(col, data))
@@ -1356,9 +1998,11 @@ def update(col, rid):
     if col == "transactions" and not data["partenaire"]:
         raise ApiError("Partenaire manquant")
     if col == "finances":
+        require_finance_writer()
         old = store.get(col, rid)
         if not old:
             raise ApiError("Ligne introuvable (supprimée par un autre utilisateur ?)", 404)
+        check_finance_links(data, rid)
         finance_guard("update", data, old, rid)
     if col == "projets" and g.user["role"] != "president":
         old = store.get(col, rid) or {}
@@ -1386,6 +2030,12 @@ def delete(col, rid):
         finance_guard("delete", None, old, rid)
     elif g.user["role"] != "president":
         raise ApiError("Droits insuffisants", 403)
+    elif store.get(col, rid) is None:
+        raise ApiError("Ligne introuvable", 404)
+    if col == "projets":
+        n = sum(1 for _, f in store.col("finances") if f.get("projet") == rid)
+        if n:
+            raise ApiError(f"Ce projet porte {n} écriture(s) de trésorerie (historique financier) : passez son statut à « Terminée » ou « Annulée » plutôt que de le supprimer.", 409)
     if col == "partenaires" and store.partner_has_ctb(rid):
         raise ApiError("Ce partenaire a des contributions enregistrées (historique financier) : passez son statut à « Inactif » plutôt que de le supprimer.", 409)
     audit("Suppression", col, label(col, store.get(col, rid) or {}))
@@ -1420,7 +2070,10 @@ def restore():
     (store.update if store.get("config", "snapshot") else store.add)("config", "snapshot", snap, g.user["username"])
     store.replace_all(rows, g.user["username"], cols)
     audit("Restauration de sauvegarde", "", f"{len(rows)} ligne(s) · {', '.join(cols)}")
-    return jsonify(ok=True, lignes=len(rows), collections=cols, ignorees=[k for k in skip if k in d])
+    pids = {rid for rid, _ in store.col("projets")}  # les écritures de trésorerie ne sont pas toujours remplacées : on signale celles qui perdent leur projet
+    lost = sum(1 for _, f in store.col("finances") if f.get("projet") and f["projet"] not in pids)
+    warns = [f"{lost} écriture(s) de trésorerie sont rattachées à un projet absent de cette sauvegarde : elles apparaîtront sous « (projet supprimé) »."] if lost else []
+    return jsonify(ok=True, lignes=len(rows), collections=cols, ignorees=[k for k in skip if k in d], avertissements=warns)
 
 
 @app.post("/api/restore/undo")
@@ -1491,6 +2144,7 @@ def build_request(kind, d):
             raise ApiError("Une dépense est attendue.")
         if kind == "depense" and data["montant"] <= st["seuil"]:
             raise ApiError(f"Cette dépense ne dépasse pas le seuil ({fcfa(st['seuil'])}) : enregistrez-la directement.")
+        check_finance_links(data)
         return (f"{KINDS[kind]} — {data['libelle'] or data['categorie'] or 'opération'}", data["montant"], data["categorie"],
                 {"op": "create", "data": data, "motif": motif}, "")
     target = str(d.get("target", ""))
@@ -1507,8 +2161,10 @@ def build_request(kind, d):
         data = clean("finances", d.get("data"), strict=True)
         if data["montant"] <= 0:
             raise ApiError("Le montant doit être supérieur à zéro.")
-        if all(data[k] == old.get(k) for k in data):
+        blank = lambda k: "" if FIELDS["finances"][k] == "t" else 0  # anciennes écritures : champs récents absents = vides
+        if all(data[k] == (blank(k) if old.get(k) is None else old.get(k)) for k in data):
             raise ApiError("Aucune modification détectée.")
+        check_finance_links(data, target)
         return (f"{KINDS[kind]} — {old.get('libelle') or old.get('categorie') or 'opération'}", data["montant"], data["categorie"],
                 {"op": "update", "target": target, "before": old, "data": data, "motif": motif}, target)
     return (f"{KINDS[kind]} — {old.get('libelle') or old.get('categorie') or 'opération'}", old.get("montant", 0), old.get("categorie", ""),
@@ -1776,6 +2432,14 @@ def member_paid(m, period):
     return int(m.get("paye") or 0) if (ex == period or (ex == "" and period == current_exercice())) else 0
 
 
+def member_paid_period(m, mid, period):
+    """Déjà payé pour un exercice : la fiche si elle porte cet exercice, sinon les reçus valides (la fiche ne garde qu'un exercice)."""
+    ex = (m.get("exercice") or "").strip()
+    if ex == period or (ex == "" and period == current_exercice()):
+        return int(m.get("paye") or 0)
+    return sum(int(r["amount"]) for r in store.receipt_cotisations(mid) if r["period"] == period and r["status"] == "valide")
+
+
 def receipt_out(r, names):
     out = {k: r[k] for k in ("id", "number", "kind", "member_id", "payer", "phone", "mode", "period", "label", "pay_date", "issued_by",
                              "issued_at", "status", "cancelled_by", "cancelled_at", "cancel_reason", "notes")}
@@ -1784,14 +2448,134 @@ def receipt_out(r, names):
     return out
 
 
+# ---------------------------------------------------------------- cotisations par exercice, impayés et relances
+COTIS_SORTIS = ("Ancien membre",)  # ne doivent plus de cotisation (sauf s'ils ont payé pour l'exercice regardé)
+
+
+def cotisation_report(members, receipts, fee, exercice, cur, relances):
+    """Situation de chaque membre pour un exercice. Aucune table en plus : tout vient des fiches et des reçus.
+    - exercice porté par la fiche (le plus récent) : la fiche fait foi (reçus ET saisies manuelles d'avant les reçus) ;
+    - autre exercice : somme des reçus valides ; tarif de l'époque = plus grand « payé + reste dû » vu sur un reçu, annulé ou non."""
+    by = {}
+    for r in receipts:
+        e = by.setdefault((r["member_id"], r["period"] or ""), {"paid": 0, "fee": 0, "last": ""})
+        e["fee"] = max(e["fee"], int(r["amount"]) + int(r["due_after"] or 0))
+        if r["status"] == "valide":
+            e["paid"] += int(r["amount"])
+            e["last"] = max(e["last"], r["pay_date"] or "")
+    years = {}
+    for (mid, per) in by:
+        years.setdefault(mid, set()).add(per)
+
+    def figures(mid, m, per):
+        ex = (m.get("exercice") or "").strip()
+        if ex == per or (ex == "" and per == cur):
+            paye, attendu, last = int(m.get("paye") or 0), int(m.get("attendu") or 0) or fee, (by.get((mid, per)) or {}).get("last", "")
+        else:
+            e = by.get((mid, per))
+            paye, attendu, last = (e["paid"], e["fee"] or fee, e["last"]) if e else (0, fee, "")
+        reste = max(0, attendu - paye)
+        return {"exercice": per, "paye": paye, "attendu": attendu, "reste": reste, "last_pay": last,
+                "etat": "a_jour" if reste == 0 else ("partiel" if paye > 0 else "impaye")}
+
+    end_year = int(exercice[-4:])
+    items, all_years = [], {cur}
+    for mid, m in members:
+        mine = set(years.get(mid, ()))
+        ex = (m.get("exercice") or "").strip() or cur
+        mine.add(ex)
+        all_years |= mine
+        now = figures(mid, m, exercice)
+        ay = str(m.get("date_adhesion") or "")[:4]
+        if now["paye"] == 0 and (m.get("statut") in COTIS_SORTIS or (ay.isdigit() and int(ay) > end_year)):
+            continue  # pas encore membre à l'époque, ou plus membre
+        rel = relances.get(mid) or {}
+        items.append({"id": mid, "nom": m.get("nom", ""), "prenoms": m.get("prenoms", ""), "telephone": m.get("telephone", ""),
+                      "statut": m.get("statut", ""), "date_adhesion": m.get("date_adhesion", ""), **now,
+                      "relance_count": int(rel.get("count") or 0), "relance_last": rel.get("last", ""),
+                      "hist": sorted((figures(mid, m, y) for y in mine), key=lambda x: x["exercice"], reverse=True)})
+    items.sort(key=lambda x: (x["nom"].lower(), x["prenoms"].lower()))
+    attendu = sum(i["attendu"] for i in items)
+    encaisse = sum(min(i["paye"], i["attendu"]) for i in items)  # un trop-perçu ne compense pas l'impayé d'un autre membre
+    totals = {"membres": len(items), "a_jour": sum(i["etat"] == "a_jour" for i in items), "partiel": sum(i["etat"] == "partiel" for i in items),
+              "impaye": sum(i["etat"] == "impaye" for i in items), "attendu": attendu, "encaisse": encaisse,
+              "reste": sum(i["reste"] for i in items), "taux": round(100 * encaisse / attendu) if attendu else 100}
+    return {"items": items, "totals": totals, "exercices": sorted(all_years, reverse=True)}
+
+
+def cotisations_access():
+    if g.user["role"] not in ("president", "tresorier"):
+        raise ApiError("Droits insuffisants", 403)
+
+
+@app.get("/api/cotisations")
+@need("lecteur")
+def list_cotisations():
+    cotisations_access()
+    cur = current_exercice()
+    ex = str(request.args.get("exercice") or cur).strip()
+    if not PERIOD_RE.match(ex):
+        raise ApiError("Exercice invalide (ex. 2026 ou 2026-2027).")
+    st = gov()
+    rep = cotisation_report(store.col("membres"), store.receipt_cotisations(), st["cotisation_fee"], ex, cur, store.get("config", "relances:" + ex) or {})
+    return no_store(jsonify(exercice=ex, current=cur, fee=st["cotisation_fee"], org_contact=st["org_contact"], **rep))
+
+
+@app.post("/api/cotisations/relance")
+@need("lecteur")
+def relance_cotisation():
+    """Note qu'un rappel a été envoyé (le message lui-même part depuis le téléphone de la personne : WhatsApp ou copie)."""
+    cotisations_access()
+    d = body()
+    mid, ex = str(d.get("member_id", "")), str(d.get("exercice") or current_exercice()).strip()
+    if not PERIOD_RE.match(ex):
+        raise ApiError("Exercice invalide.")
+    m = store.get("membres", mid)
+    if m is None:
+        raise ApiError("Membre introuvable.", 404)
+    key = "relances:" + ex
+    doc = store.get("config", key)
+    new = {"count": int((doc or {}).get(mid, {}).get("count") or 0) + 1, "last": datetime.now(timezone.utc).date().isoformat(), "by": g.user["username"]}
+    (store.update if doc is not None else store.add)("config", key, {**(doc or {}), mid: new}, g.user["username"])
+    audit("Relance de cotisation", f"{m.get('nom', '')} {m.get('prenoms', '')}".strip(), f"Exercice {ex} · rappel n°{new['count']}")
+    return jsonify(ok=True, count=new["count"], last=new["last"])
+
+
+RECEIPT_KINDS = ("adhesion", "cotisation", "autre")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
 @app.get("/api/receipts")
 @need("lecteur")
 def list_receipts():
+    """Une page de reçus (filtres appliqués par le serveur) + des totaux calculés sur l'ensemble des reçus."""
     if g.user["role"] not in ("president", "tresorier"):
         raise ApiError("Droits insuffisants", 403)
+    a = request.args
+    kind, status, dfrom, dto, q = (a.get(k, "").strip() for k in ("kind", "status", "from", "to", "q"))
+    if kind and kind not in RECEIPT_KINDS:
+        raise ApiError("Nature de reçu invalide.")
+    if status and status not in ("valide", "annule"):
+        raise ApiError("Statut invalide.")
+    if any(x and not DATE_RE.match(x) for x in (dfrom, dto)):
+        raise ApiError("Date invalide (AAAA-MM-JJ).")
+    if len(q) > 100:
+        raise ApiError("Recherche trop longue.")
+    try:
+        limit, offset = min(max(int(a.get("limit", 50)), 1), 200), max(int(a.get("offset", 0)), 0)
+    except ValueError:
+        raise ApiError("Pagination invalide.")
+    rows, total = store.receipt_search(kind, status, dfrom, dto, q, limit, offset)
+    year = current_exercice()
+    paid, every = store.receipt_totals(year)
+    by_kind = {r["kind"]: (int(r["n"]), int(r["total"])) for r in paid}
+    counts = {"total": sum(int(r["n"]) for r in every), "annule": sum(int(r["n"]) for r in every if r["status"] == "annule"),
+              **{k: sum(int(r["n"]) for r in every if r["kind"] == k) for k in RECEIPT_KINDS}}
+    stats = {"year": year, "emis": sum(n for n, _ in by_kind.values()), "encaisse": sum(t for _, t in by_kind.values()),
+             **{k: by_kind.get(k, (0, 0))[1] for k in RECEIPT_KINDS}}
     names, st, m = {u["username"]: display_of(u) for u in store.users()}, gov(), store.mandate_active()
-    return no_store(jsonify(items=[receipt_out(r, names) for r in store.receipt_list()], exercice=current_exercice(),
-                            fees={"adhesion": st["adhesion_fee"], "cotisation": st["cotisation_fee"]},
+    return no_store(jsonify(items=[receipt_out(r, names) for r in rows], total=total, limit=limit, offset=offset, counts=counts, stats=stats,
+                            exercice=year, fees={"adhesion": st["adhesion_fee"], "cotisation": st["cotisation_fee"]},
                             org={"contact": st["org_contact"], "mandate": m["reference"] if m else ""},
                             can_issue=can_write_finances(g.user["role"])))
 
@@ -1814,6 +2598,9 @@ def issue_receipt():
     if d.get("mode") not in FIN_MODES:
         raise ApiError("Mode de paiement invalide.")
     mode = d["mode"]
+    ref = " ".join(str(d.get("reference", "")).split())[:60]  # n° de transaction Mobile Money / chèque (facultatif)
+    if ref:
+        check_finance_links({"reference": ref})
     pay_date = parse_date(d.get("pay_date"), "Date du paiement")
     if pay_date > datetime.now(timezone.utc).date() + timedelta(days=1):
         raise ApiError("La date du paiement ne peut pas être dans le futur.")
@@ -1831,7 +2618,7 @@ def issue_receipt():
 
     def fin(number, payer, categorie, montant):  # la recette liée, repérée par le numéro du reçu
         return {**clean("finances", {"date": pay_date.isoformat(), "type": "Recette", "categorie": categorie, "montant": montant,
-                                      "libelle": f"Reçu {number} — {payer}", "mode": mode}, strict=True), "_recu": number}
+                                      "libelle": f"Reçu {number} — {payer}", "mode": mode, "reference": ref}, strict=True), "_recu": number}
 
     specs = []
     if kind == "adhesion":
@@ -1870,7 +2657,7 @@ def issue_receipt():
         m = store.get("membres", str(d.get("member_id", "")))
         if m is None:
             raise ApiError("Membre introuvable.", 404)
-        paid = member_paid(m, period)
+        paid = member_paid_period(m, str(d.get("member_id", "")), period)
         due = max(0, fee_c - paid)
         if due <= 0:
             raise ApiError(f"Ce membre est déjà à jour pour l'exercice {period}.", 409)
@@ -2122,7 +2909,7 @@ def delete_solicitation(sid):
     return jsonify(ok=True)
 
 
-def ctb_spec(d, partner, sol, cid, rq, collected_other=0):
+def ctb_spec(d, partner, sol, cid, rq, collected_other=0, replaces_fid=""):
     """Contribution validée + écriture de recette liée (catégorie dédiée, références partenaire / sollicitation)."""
     amount = money(d.get("amount"), "Montant", 1)
     rec = parse_date(d.get("received_date"), "Date de réception")
@@ -2133,6 +2920,10 @@ def ctb_spec(d, partner, sol, cid, rq, collected_other=0):
     motif = str(d.get("motif") or (sol["motif"] if sol else "")).strip()[:300]
     if len(motif) < 3:
         raise ApiError("Le motif de la contribution est obligatoire.")
+    # référence : celle qui est envoyée ; en correction, celle de l'écriture remplacée si rien n'est envoyé
+    ref = " ".join(str(d["reference"] if "reference" in d else (store.get("finances", replaces_fid) or {}).get("reference", "")).split())[:60]
+    if ref:
+        check_finance_links({"reference": ref}, replaces_fid)
     if sol:
         target = int(sol["amount_promised"] or sol["amount_requested"])
         if collected_other + amount > target and not d.get("confirm_over"):
@@ -2143,7 +2934,7 @@ def ctb_spec(d, partner, sol, cid, rq, collected_other=0):
 
     def ops(number):
         return [("create", "finances", fid, {**clean("finances", {"date": rec.isoformat(), "type": "Recette", "categorie": PARTNER_CAT, "montant": amount,
-                                                                "libelle": f"{pname} — {motif}", "mode": mode}, strict=True),
+                                                                "libelle": f"{pname} — {motif}", "mode": mode, "reference": ref}, strict=True),
                                              "_contrib": cid, "_ctb": number, "_partner": pid, "_sol": sid})]
     return {"id": cid, "request_id": rq, "partner_id": pid, "solicitation_id": sid or None, "amount": amount, "received_date": rec.isoformat(), "motif": motif,
             "mode": mode, "notes": str(d.get("notes", "")).strip()[:300], "finance_id": fid, "ops": ops,
@@ -2222,7 +3013,7 @@ def correct_contribution(cid):
     partner, sol = partner_and_sol({**d, "partner_id": c["partner_id"], "solicitation_id": c["solicitation_id"]})
     others = int(sol["collected"]) - int(c["amount"]) if sol else 0
     new_id = uuid.uuid4().hex[:12]
-    spec = ctb_spec({**d, "received_date": d.get("received_date") or c["received_date"]}, partner, sol, new_id, None, others)
+    spec = ctb_spec({**d, "received_date": d.get("received_date") or c["received_date"]}, partner, sol, new_id, None, others, c["finance_id"] or "")
     ops = [("delete", "finances", c["finance_id"])] if c["finance_id"] and store.get("finances", c["finance_id"]) is not None else []
     notes = [(store.users_by_role("president"), "financiere", "Contribution corrigée", f"{c['number']} → {partner.get('nom', '')} · {fcfa(spec['amount'])} — motif : {reason}")]
     row = store.ctb_correct(cid, spec, g.user["username"], int(time.time()), reason, ops, notes)
@@ -2468,7 +3259,10 @@ def upload():
         raise ApiError("Droits insuffisants", 403)
     if not f or not f.filename:
         raise ApiError("Aucun fichier")
-    name = os.path.basename(f.filename.replace("\\", "/"))[:150]
+    name = os.path.basename(f.filename.replace("\\", "/"))
+    if "." in name:
+        stem, ext = name.rsplit(".", 1)
+        name = stem[:max(1, 149 - len(ext))] + "." + ext[:20]  # 150 caractères au plus, extension conservée
     if "." not in name or name.rsplit(".", 1)[-1].lower() not in FILE_EXT:
         raise ApiError("Type non autorisé (PDF, Word, Excel, PowerPoint, images, CSV, TXT, ZIP).")
     data = f.read(MAX_UP + 1)
@@ -2536,21 +3330,23 @@ def download(fid):
 @need("lecteur")
 def remove_file(fid):
     f = store.file_get(fid)
-    if f and f["module"] == "validations":  # les justificatifs d'une demande soumise sont intouchables
+    if f is None:
+        raise ApiError("Document introuvable", 404)
+    if f["module"] == "validations":  # les justificatifs d'une demande soumise sont intouchables
         v = store.val_get(f["ref_id"])
         if g.user["role"] != "tresorier" or not v or v["requested_by"] != g.user["username"] or v["status"] != "brouillon":
             raise ApiError("Droits insuffisants", 403)
     elif g.user["role"] != "president":
         raise ApiError("Droits insuffisants", 403)
     store.file_remove(fid, g.user["username"])  # suppression « douce » : le fichier reste en base
-    audit("Document supprimé", f["module"] if f else "", f["name"] if f else fid)
+    audit("Document supprimé", f["module"], f["name"])
     return jsonify(ok=True)
 
 
 @app.get("/api/users")
 @need("president")
 def list_users():
-    return jsonify(users=store.users())
+    return jsonify(users=[{**u, "twofa": twofa_enabled(u["username"])} for u in store.users()])
 
 
 @app.post("/api/users")
@@ -2597,10 +3393,14 @@ def edit_user(name):
 def delete_user(name):
     if name == g.user["username"]:
         raise ApiError("Vous ne pouvez pas supprimer votre propre compte.")
+    if not store.user(name):
+        raise ApiError("Utilisateur introuvable", 404)
     m = store.mandate_active()
     if m and name in (m["president"], m["treasurer"]):
         raise ApiError("Ce compte occupe une fonction du mandat en cours : procédez d'abord au renouvellement du bureau.", 409)
     store.del_user(name)
+    store.delete("config", twofa_key(name))
+    store.delete("config", "push:" + name)
     store.sessions_revoke(name)
     audit("Compte supprimé", name)
     return jsonify(ok=True)
@@ -2616,28 +3416,14 @@ def list_audit():
     return jsonify(rows)
 
 
-@app.delete("/api/audit/<int:aid>")
-@need("president")
-def delete_audit(aid):
-    if not store.audit_delete(aid):
-        raise ApiError("Entrée introuvable", 404)
-    return jsonify(ok=True)
-
-
-@app.delete("/api/audit")
-@need("president")
-def clear_audit():
-    return jsonify(ok=True, supprimees=store.audit_clear())
-
-
 # ================================================================== pages
 @app.get("/api/public/projets")
 def public_projets():
     """Projets publiés par l'administrateur : visibles sans connexion, champs non sensibles uniquement."""
     out = []
-    for col, rid, d in store.records():
-        if col == "projets" and d.get("publie") == "Oui" and d.get("statut") != "Annulée":
-            out.append({"id": rid, **{k: d.get(k, "") for k in ("nom", "description", "lieu", "echeance", "statut", "image")}})
+    for rid, d in store.col("projets"):  # seulement les projets : cette page est publique, elle ne doit pas lire toute la base à chaque appel
+        if d.get("publie") == "Oui" and d.get("statut") != "Annulée":
+            out.append({"id": rid, **{k: d.get(k, "") for k in PUBLIC_FIELDS}})
     out.sort(key=lambda p: p["echeance"] or "9999")
     r = jsonify(out)
     r.headers["Cache-Control"] = "public, max-age=60"

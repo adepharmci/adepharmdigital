@@ -21,10 +21,11 @@ export default function ReceiptEditor({ me, preset, org, onClose, onIssued }) {
   const [mode, setMode] = useState(FIN_MODES[0]);
   const [payDate, setPayDate] = useState(todayStr());
   const [notes, setNotes] = useState('');
+  const [reference, setReference] = useState('');
   const [mem, setMem] = useState({ nom: '', prenoms: '', promotion: '', telephone: '', fonction: '' });
   const [withCot, setWithCot] = useState(false);
   const [cotAmt, setCotAmt] = useState(feeC);
-  const [period, setPeriod] = useState(exo);
+  const [period, setPeriod] = useState(preset?.period || exo);
   const [memberId, setMemberId] = useState(preset?.memberId || '');
   const [q, setQ] = useState('');
   const [amount, setAmount] = useState('');
@@ -61,7 +62,7 @@ export default function ReceiptEditor({ me, preset, org, onClose, onIssued }) {
   const submit = async (confirmDup = false) => {
     setBusy(true);
     try {
-      const body = { kind, mode, pay_date: payDate, notes, request_id: rid };
+      const body = { kind, mode, pay_date: payDate, notes, reference: reference.trim(), request_id: rid };
       if (kind === 'adhesion') Object.assign(body, { amount: feeA, member: mem, with_cotisation: withCot, cotisation_amount: +cotAmt || 0, period, confirm_duplicate: confirmDup });
       else if (kind === 'cotisation') Object.assign(body, { amount: +amount || 0, member_id: memberId, period });
       else Object.assign(body, { amount: +amount || 0, ...other });
@@ -136,6 +137,7 @@ export default function ReceiptEditor({ me, preset, org, onClose, onIssued }) {
           <div className="grid gap-3 sm:grid-cols-2">
             <Field label="Date du paiement"><input type="date" className="input" value={payDate} max={todayStr()} onChange={(e) => setPayDate(e.target.value)} /></Field>
             <Field label="Mode de paiement"><select className="input" value={mode} onChange={(e) => setMode(e.target.value)}>{FIN_MODES.map((x) => <option key={x}>{x}</option>)}</select></Field>
+            <Field label="Référence de la transaction (facultatif)" full><input className="input" placeholder="N° Mobile Money, de chèque ou de virement" maxLength={60} value={reference} onChange={(e) => setReference(e.target.value)} /></Field>
             <Field label="Observation (facultatif)" full><input className="input" value={notes} onChange={(e) => setNotes(e.target.value)} /></Field>
           </div>
 

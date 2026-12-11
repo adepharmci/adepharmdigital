@@ -12,7 +12,7 @@ FROM python:3.12-slim
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY app.py README.md ./
+COPY app.py reports.py README.md ./
 COPY --from=web /web/dist ./static
 RUN useradd -m app && chown -R app /app
 USER app

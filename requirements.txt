@@ -1,4 +1,6 @@
 Flask>=3.0,<4
-gunicorn>=22.0
+gunicorn>=22.0,<24
 psycopg[binary,pool]>=3.2,<4
 cryptography>=42,<60
+openpyxl>=3.1,<4
+reportlab>=4.2,<6

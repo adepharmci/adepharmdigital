@@ -169,7 +169,7 @@ export const Field = ({ label, children, full }) => (
 
 // Champ de formulaire selon le type de colonne (t, n, d, x, liste)
 export function FieldInput({ ty, value, onChange, ...rest }) {
-  if (Array.isArray(ty)) return <select className="input" value={value} onChange={(e) => onChange(e.target.value)} {...rest}>{ty.map((o) => <option key={o}>{o}</option>)}</select>;
+  if (Array.isArray(ty)) return <select className="input" value={value} onChange={(e) => onChange(e.target.value)} {...rest}>{ty.map((o) => (Array.isArray(o) ? <option key={o[0]} value={o[0]}>{o[1]}</option> : <option key={o}>{o}</option>))}</select>;
   if (ty === 'x') return <textarea className="input min-h-24" rows={3} value={value} onChange={(e) => onChange(e.target.value)} {...rest} />;
   return <input className="input" type={ty === 'n' ? 'number' : ty === 'd' ? 'date' : 'text'} min={ty === 'n' ? 0 : undefined} value={value} onChange={(e) => onChange(e.target.value)} {...rest} />;
 }

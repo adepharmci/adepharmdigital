@@ -11,10 +11,16 @@ export default function Login({ onLogin }) {
   const [p, setP] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  const [need, setNeed] = useState(false); // le serveur demande le code de double authentification
+  const [code, setCode] = useState('');
   const submit = async (e) => {
     e.preventDefault();
     setBusy(true); setErr('');
-    try { onLogin(await api('POST', '/api/login', { username: u, password: p })); }
+    try {
+      const r = await api('POST', '/api/login', need ? { username: u, password: p, code } : { username: u, password: p });
+      if (r.need_2fa) { setNeed(true); setBusy(false); return; }
+      onLogin(r);
+    }
     catch (x) { setErr(x.message); setBusy(false); }
   };
   return (
@@ -41,13 +47,23 @@ export default function Login({ onLogin }) {
           </div>
           <span className="mb-4 grid size-12 place-items-center rounded-2xl bg-brand-50 text-brand-500 dark:bg-brand-500/15"><ShieldCheck className="size-6" /></span>
           <h2 className="text-2xl font-extrabold text-slate-900 dark:text-white">Connexion</h2>
-          <p className="mt-1 mb-6 text-sm text-slate-500">Entrez votre identifiant et votre mot de passe.</p>
+          <p className="mt-1 mb-6 text-sm text-slate-500">{need ? 'Entrez le code à 6 chiffres de votre application d’authentification, ou un code de secours.' : 'Entrez votre identifiant et votre mot de passe.'}</p>
+          {!need ? (
+            <>
           <label className="label" htmlFor="u1">Identifiant</label>
           <div className="relative mb-4"><User className="absolute top-1/2 left-4 size-4 -translate-y-1/2 text-slate-400" /><input id="u1" className="input pl-11" autoFocus autoComplete="username" value={u} onChange={(e) => setU(e.target.value)} /></div>
           <label className="label" htmlFor="p1">Mot de passe</label>
           <div className="relative mb-2"><Lock className="absolute top-1/2 left-4 size-4 -translate-y-1/2 text-slate-400" /><input id="p1" type="password" className="input pl-11" autoComplete="current-password" value={p} onChange={(e) => setP(e.target.value)} /></div>
+            </>
+          ) : (
+            <>
+              <label className="label" htmlFor="c1">Code de vérification</label>
+              <div className="relative mb-2"><ShieldCheck className="absolute top-1/2 left-4 size-4 -translate-y-1/2 text-slate-400" /><input id="c1" className="input pl-11 tracking-widest" autoFocus autoComplete="one-time-code" inputMode="text" placeholder="123 456" value={code} onChange={(e) => setCode(e.target.value)} /></div>
+              <button type="button" className="mb-2 text-sm font-semibold text-brand-500 underline" onClick={() => { setNeed(false); setCode(''); setErr(''); }}>Retour</button>
+            </>
+          )}
           <p className="mb-4 min-h-5 text-sm font-medium text-red-600" role="alert">{err}</p>
-          <button className="btn btn-primary w-full py-3" disabled={busy || !u || !p}>{busy ? 'Connexion…' : 'Entrer'}</button>
+          <button className="btn btn-primary w-full py-3" disabled={busy || !u || !p || (need && !code.trim())}>{busy ? 'Connexion…' : need ? 'Vérifier' : 'Entrer'}</button>
         </motion.form>
       </div>
     </div>

@@ -1,6 +1,6 @@
 import {
-  Archive, Briefcase, CalendarDays, ClipboardList, Coins, DatabaseBackup, FolderOpen, Handshake,
-  KeyRound, Landmark, LayoutDashboard, Library, Mail, Receipt, ScrollText, Settings, ShieldCheck, UserCog, Users,
+  Archive, Briefcase, CalendarDays, ClipboardList, Coins, DatabaseBackup, FileText, FolderOpen, Handshake,
+  KeyRound, Landmark, LayoutDashboard, Library, Mail, Receipt, ScrollText, Settings, ShieldCheck, UserCog, Users, Wallet,
 } from 'lucide-react';
 
 // Icône, libellé et sous-titre de chaque page
@@ -18,6 +18,8 @@ export const PAGES = {
   aud: { icon: ScrollText, label: 'Audit', sub: 'Journal des actions effectuées dans le logiciel.' },
   usr: { icon: UserCog, label: 'Utilisateurs', sub: 'Comptes, rôles et mots de passe.' },
   rec: { icon: Receipt, label: 'Reçus de paiement', sub: 'Adhésions, cotisations annuelles et autres paiements : reçus numérotés à imprimer.' },
+  rap: { icon: FileText, label: 'Rapports', sub: 'Rapport financier pour l’assemblée générale, état de trésorerie et situation d’un partenaire, en PDF ou Excel.' },
+  cot: { icon: Wallet, label: 'Cotisations', sub: 'Situation de chaque membre par exercice : à jour, partiel ou impayé, avec rappel en un geste.' },
   val: { icon: ShieldCheck, label: 'Validations', sub: 'Demandes de la trésorerie à valider, décisions et suivi.' },
   gov: { icon: Landmark, label: 'Mandat & gouvernance', sub: 'Bureau en fonction, règles de validation et délégation.' },
   vault: { icon: KeyRound, label: 'Accès des chaînes', sub: 'Mots de passe de YouTube, TikTok, WhatsApp, Facebook, Gmail… dans un coffre chiffré.' },

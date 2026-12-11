@@ -7,7 +7,7 @@ import { useTheme } from '../lib/theme';
 import { PAGES } from './icons';
 import { Logo, cx } from './ui';
 
-const MAIN = ['dash', 'val', 'membres', 'finances', 'rec', 'activites', 'partenaires', 'projets', 'courriers', 'reunions', 'ressources', 'arc'];
+const MAIN = ['dash', 'val', 'membres', 'finances', 'rec', 'cot', 'rap', 'activites', 'partenaires', 'projets', 'courriers', 'reunions', 'ressources', 'arc'];
 
 // Libellé d'une page selon la fonction : le trésorier « suit » ses demandes, le président les « valide »
 export const pageLabel = (k, me) => (k === 'val' && me.role === 'tresorier' ? 'Suivi des validations' : PAGES[k].label);

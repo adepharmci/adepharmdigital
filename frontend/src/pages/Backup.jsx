@@ -6,6 +6,8 @@ import { todayStr } from '../lib/config';
 import { useData } from '../lib/data';
 import { PAGES } from '../components/icons';
 import { PageHero, useToast } from '../components/ui';
+import TwoFactor from '../components/TwoFactor';
+import PushToggle from '../components/PushToggle';
 const COLS = ['membres', 'finances', 'activites', 'partenaires', 'transactions', 'projets', 'courriers', 'reunions', 'ressources'];
 
 export default function Backup({ me }) {
@@ -35,7 +37,7 @@ export default function Backup({ me }) {
       if (!found.length) { toast('Fichier de sauvegarde non valide.', 'err'); return; }
       const detail = found.map((c) => `• ${c} : ${o[c].length}`).join('\n');
       if (!confirm(`Remplacer ces données par celles du fichier ?\n\n${detail}\n\nLes autres modules ne sont pas touchés. Une copie de sécurité est conservée : vous pourrez annuler.`)) return;
-      try { const res = await api('POST', '/api/restore', o); await reload(); toast(`Sauvegarde restaurée (${res.lignes} lignes). Vous pouvez l’annuler ci-dessous.` + (res.ignorees?.length ? ' Les finances et les membres (cotisations) n’ont pas été modifiés : ils relèvent de la trésorerie.' : '')); }
+      try { const res = await api('POST', '/api/restore', o); await reload(); toast(`Sauvegarde restaurée (${res.lignes} lignes). Vous pouvez l’annuler ci-dessous.` + (res.ignorees?.length ? ' Les finances et les membres (cotisations) n’ont pas été modifiés : ils relèvent de la trésorerie.' : '') + (res.avertissements?.length ? ' ⚠ ' + res.avertissements.join(' ') : '')); }
       catch (x) { toast('Échec : ' + x.message, 'err'); }
     };
     r.readAsText(file);
@@ -58,7 +60,7 @@ export default function Backup({ me }) {
         {isPres && (
           <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} className="card space-y-4 p-6">
             <h3 className="flex items-center gap-2 font-bold text-slate-900 dark:text-white"><DatabaseBackup className="size-5 text-brand-500" />Copie de sécurité</h3>
-            <p className="text-sm text-slate-500">Les données sont enregistrées dans la base de données en ligne, partagée par tous les ordinateurs. Une copie de sécurité reste conseillée.</p>
+            <p className="text-sm text-slate-500">Cette copie manuelle contient les modules de gestion (membres, finances, activités, partenaires, projets, courriers, réunions, ressources). Elle ne contient <strong>pas</strong> les reçus, contributions, mandats, validations, comptes, coffre ni documents. La sauvegarde complète se fait automatiquement chaque nuit via GitHub (voir le README) : vérifiez qu’elle est activée.</p>
             <button className="btn btn-primary" onClick={exportAll}><Download className="size-4" />Télécharger la sauvegarde</button>
             <div>
               <label className="label">Restaurer une sauvegarde (remplace les modules contenus dans le fichier)</label>
@@ -77,6 +79,8 @@ export default function Backup({ me }) {
           <div><label className="label">Nouveau mot de passe (8 min., lettres et chiffres)</label><input type="password" className="input" autoComplete="new-password" value={pw.next} onChange={(e) => setPw((x) => ({ ...x, next: e.target.value }))} /></div>
           <button className="btn btn-primary" disabled={!pw.old || !pw.next}>Modifier</button>
         </motion.form>
+        <TwoFactor />
+        <PushToggle />
       </div>
     </div>
   );

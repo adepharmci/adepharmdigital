@@ -5,7 +5,7 @@ import { ACCEPT, FIN_MODES, KINDS, dfr, fmt, todayStr } from '../lib/config';
 import { useData } from '../lib/data';
 import { Field, FieldInput, Modal, useToast } from './ui';
 
-const blank = (kind) => ({ date: todayStr(), type: kind === 'exceptionnelle' ? 'Recette' : 'Dépense', categorie: '', montant: '', libelle: '', mode: FIN_MODES[0] });
+const blank = (kind) => ({ date: todayStr(), type: kind === 'exceptionnelle' ? 'Recette' : 'Dépense', categorie: '', montant: '', libelle: '', mode: FIN_MODES[0], reference: '', projet: '' });
 const HELP = {
   depense: 'Dépense dépassant le seuil fixé par le président.',
   modification: 'Corriger une opération déjà validée par le président.',
@@ -34,7 +34,7 @@ export default function ValidationForm({ preset, onClose, onDone }) {
   const pickTarget = (id) => {
     setTarget(id);
     const r = D.finances.find((x) => x.id === id);
-    if (r) setData({ date: r.date, type: r.type, categorie: r.categorie, montant: r.montant, libelle: r.libelle, mode: r.mode });
+    if (r) setData({ date: r.date, type: r.type, categorie: r.categorie, montant: r.montant, libelle: r.libelle, mode: r.mode, reference: r.reference || '', projet: r.projet || '' });
   };
 
   const submit = async (send) => {
@@ -78,6 +78,8 @@ export default function ValidationForm({ preset, onClose, onDone }) {
               <Field label="Montant (FCFA) *"><FieldInput ty="n" value={data.montant} onChange={set('montant')} /></Field>
               <Field label="Libellé" full><FieldInput ty="t" value={data.libelle} onChange={set('libelle')} /></Field>
               <Field label="Paiement"><FieldInput ty={FIN_MODES} value={data.mode} onChange={set('mode')} /></Field>
+              <Field label="Référence (n° de transaction, chèque…)"><FieldInput ty="t" value={data.reference} onChange={set('reference')} /></Field>
+              <Field label="Projet concerné" full><FieldInput ty={[['', '— Aucun projet —'], ...D.projets.map((p) => [p.id, p.nom])]} value={data.projet} onChange={set('projet')} /></Field>
             </>
           )}
           <Field label={kind === 'depense' ? 'Motif / objet (facultatif)' : 'Motif *'} full>

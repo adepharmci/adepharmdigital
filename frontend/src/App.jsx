@@ -19,17 +19,22 @@ import Validations from './pages/Validations';
 import Governance from './pages/Governance';
 import Vault from './pages/Vault';
 import Receipts from './pages/Receipts';
+import Cotisations from './pages/Cotisations';
+import Reports from './pages/Reports';
 import Partners from './pages/Partners';
 import { PrintProvider } from './components/PrintPortal';
 import Settings from './pages/Settings';
+import TwoFactor from './components/TwoFactor';
 
 function Page({ view, me, go }) {
-  const { tab, pid, q, add, vid, kind } = view;
+  const { tab, pid, q, add, vid, kind, memberId, period } = view;
   if (tab === 'dash') return <Dashboard me={me} go={go} />;
   if (tab === 'val' && (['president', 'tresorier'].includes(me.role) || me.decider)) return <Validations me={me} go={go} vid={vid} />;
   if (tab === 'gov' && me.role === 'president') return <Governance me={me} />;
   if (tab === 'vault' && me.role === 'president') return <Vault />;
-  if (tab === 'rec' && ['president', 'tresorier'].includes(me.role)) return <Receipts me={me} kind={kind} />;
+  if (tab === 'rec' && ['president', 'tresorier'].includes(me.role)) return <Receipts me={me} kind={kind} memberId={memberId} period={period} />;
+  if (tab === 'cot' && ['president', 'tresorier'].includes(me.role)) return <Cotisations me={me} go={go} />;
+  if (tab === 'rap' && ['president', 'tresorier'].includes(me.role)) return <Reports />;
   if (tab === 'partenaires' && pid) return <PartnerDetail pid={pid} me={me} go={go} />;
   if (tab === 'partenaires') return <Partners me={me} go={go} q={q || ''} />;
   if (tab === 'ressources') return <Library me={me} openAdd={add} />;
@@ -50,7 +55,7 @@ function Shell({ me: me0, onLogout }) {
   const [view, setView] = useState({ tab: 'dash', pid: null, q: '', add: false, vid: null, kind: null, n: 0 });
   const [menu, setMenu] = useState(false);
   const go = useCallback((tab, o = {}) => {
-    setView((v) => ({ tab, pid: o.pid || null, q: o.q || '', add: !!o.add, vid: o.vid || null, kind: o.kind || null, n: v.n + 1 }));
+    setView((v) => ({ tab, pid: o.pid || null, q: o.q || '', add: !!o.add, vid: o.vid || null, kind: o.kind || null, memberId: o.memberId || null, period: o.period || null, n: v.n + 1 }));
     window.scrollTo({ top: 0 });
   }, []);
   const activeTab = view.tab;
@@ -76,6 +81,21 @@ function Shell({ me: me0, onLogout }) {
   );
 }
 
+function TwoFactorGate({ onDone, onLogout }) {
+  return (
+    <div className="grid min-h-screen place-items-center p-6">
+      <div className="w-full max-w-md space-y-4">
+        <div className="card p-6">
+          <h2 className="text-xl font-extrabold text-slate-900 dark:text-white">Activez la double authentification</h2>
+          <p className="mt-2 text-sm text-slate-500">Elle est obligatoire pour le président et le trésorier, qui gèrent l’argent et les accès de l’association. Cela prend deux minutes ; vous pourrez ensuite accéder à l’application.</p>
+        </div>
+        <TwoFactor onDone={onDone} />
+        <button className="btn btn-ghost w-full" onClick={onLogout}>Se déconnecter</button>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [me, setMe] = useState(undefined); // undefined = vérification, null = déconnecté
   useEffect(() => {
@@ -90,6 +110,8 @@ export default function App() {
         <div className="grid min-h-screen place-items-center"><div className="size-10 animate-spin rounded-full border-4 border-brand-500/20 border-t-brand-500" /></div>
       ) : !me ? (
         <Login onLogin={setMe} />
+      ) : me.twofa_missing ? (
+        <TwoFactorGate onDone={() => api('GET', '/api/me').then(setMe).catch(() => setMe(null))} onLogout={logout} />
       ) : (
         <DataProvider key={me.username}><PrintProvider><Shell me={me} onLogout={logout} /></PrintProvider></DataProvider>
       )}

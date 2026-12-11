@@ -22,6 +22,23 @@ export async function api(method, url, body) {
   return j;
 }
 
+// Télécharge un fichier (rapport PDF / Excel) : les erreurs du serveur sont lues et affichées, la session expirée est gérée comme ailleurs.
+export async function download(url, fallbackName) {
+  let r;
+  try { r = await fetch(url, { credentials: 'same-origin' }); } catch { throw new Error('Serveur injoignable'); }
+  if (r.status === 401) { onAuthLost(); throw new Error('Session expirée'); }
+  if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || 'Erreur ' + r.status); }
+  const blob = await r.blob();
+  const m = /filename="([^"]+)"/.exec(r.headers.get('Content-Disposition') || '');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = m ? m[1] : fallbackName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
 export async function upload(file, module, ref, note) {
   const fd = new FormData();
   fd.append('file', file);

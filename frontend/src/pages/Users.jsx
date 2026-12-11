@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { KeyRound, Pencil, Trash2, UserCog, UserPlus } from 'lucide-react';
+import { KeyRound, Pencil, ShieldOff, Trash2, UserCog, UserPlus } from 'lucide-react';
 import { api } from '../lib/api';
 import { ROLES, ROLE_OPTIONS, displayName } from '../lib/config';
 import { PAGES } from '../components/icons';
@@ -29,6 +29,12 @@ export default function Users({ me }) {
     try { await api('PUT', '/api/users/' + encodeURIComponent(rp.user), { password: rp.pw }); toast('Mot de passe modifié. Le compte est déconnecté partout.'); setRp(null); }
     catch (x) { toast(x.message, 'err'); }
   };
+  const [r2, setR2] = useState(null); // { user, pw } : réinitialisation de la double authentification
+  const reset2fa = async (e) => {
+    e.preventDefault();
+    try { await api('POST', '/api/users/' + encodeURIComponent(r2.user) + '/2fa/reset', { password: r2.pw }); toast('Double authentification réinitialisée : le compte la reconfigurera à sa prochaine connexion.'); setR2(null); load(); }
+    catch (x) { toast(x.message, 'err'); }
+  };
   const remove = async (u) => {
     if (!confirm('Supprimer ce compte ?')) return;
     try { await api('DELETE', '/api/users/' + encodeURIComponent(u)); load(); } catch (x) { toast(x.message, 'err'); }
@@ -46,18 +52,20 @@ export default function Users({ me }) {
       </form>
       <div className="card scroll-thin overflow-x-auto">
         <table className="w-full min-w-max">
-          <thead><tr><th className="th">Identifiant</th><th className="th">Nom affiché</th><th className="th">Rôle</th><th className="th" /></tr></thead>
+          <thead><tr><th className="th">Identifiant</th><th className="th">Nom affiché</th><th className="th">Rôle</th><th className="th">2FA</th><th className="th" /></tr></thead>
           <tbody>
             {(U || []).map((x) => (
               <tr key={x.username} className="tr">
                 <td className="td font-semibold text-slate-900 dark:text-white">{x.username}</td>
                 <td className="td">{displayName(x)}</td>
                 <td className="td"><Badge value={ROLES[x.role]} t={x.role === 'president' ? 'blue' : 'gray'} /></td>
+                <td className="td"><Badge value={x.twofa ? 'Active' : 'Non'} t={x.twofa ? 'green' : 'gray'} /></td>
                 <td className="td text-right">
                   <div className="flex items-center justify-end gap-1">
                     <button className="icon-btn" onClick={() => rename(x)} title="Modifier le nom affiché"><Pencil className="size-4" /></button>
                     {x.username === me.username ? <span className="text-xs text-slate-400">(vous)</span> : (
                       <>
+                      {x.twofa && <button className="icon-btn" onClick={() => setR2({ user: x.username, pw: '' })} title="Réinitialiser la double authentification (téléphone perdu)"><ShieldOff className="size-4" /></button>}
                       <button className="btn btn-ghost btn-sm" onClick={() => setRp({ user: x.username, pw: '' })}><KeyRound className="size-3.5" />Nouveau mot de passe</button>
                       <button className="icon-btn hover:!text-red-600" onClick={() => remove(x.username)} title="Supprimer"><Trash2 className="size-4" /></button>
                       </>
@@ -70,6 +78,15 @@ export default function Users({ me }) {
         </table>
         {U && !U.length && <Empty icon={UserCog}>Aucun utilisateur.</Empty>}
       </div>
+      <Modal open={!!r2} onClose={() => setR2(null)} title={`Réinitialiser la double authentification — ${r2?.user || ''}`} icon={ShieldOff}>
+        {r2 && (
+          <form onSubmit={reset2fa} className="space-y-4">
+            <p className="text-sm text-slate-500">À utiliser si cette personne a perdu son téléphone et ses codes de secours. Elle est déconnectée partout et devra reconfigurer la double authentification. Confirmez avec <strong>votre</strong> mot de passe.</p>
+            <Field label="Votre mot de passe"><input type="password" className="input" autoFocus autoComplete="current-password" value={r2.pw} onChange={(e) => setR2({ ...r2, pw: e.target.value })} /></Field>
+            <div className="flex justify-end gap-2"><button type="button" className="btn btn-ghost" onClick={() => setR2(null)}>Annuler</button><button className="btn btn-primary" disabled={!r2.pw}>Réinitialiser</button></div>
+          </form>
+        )}
+      </Modal>
       <Modal open={!!rp} onClose={() => setRp(null)} title={`Nouveau mot de passe — ${rp?.user || ''}`} icon={KeyRound}>
         {rp && (
           <form onSubmit={reset} className="space-y-4">

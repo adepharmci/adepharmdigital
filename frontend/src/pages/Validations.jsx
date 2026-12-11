@@ -14,15 +14,17 @@ const FKEYS = DEF.finances[1].map((f) => f[0]);
 const when_ = (v) => v.submitted_at || v.created_at;
 
 function OpTable({ p }) {
+  const { D } = useData();
+  const show = (k, v) => (k === 'projet' ? (v ? D.projets.find((x) => x.id === v)?.nom || '(projet supprimé)' : '') : v);
   if (p.op === 'update') {
     return (
       <table className="w-full text-sm"><thead><tr><th className="th">Champ</th><th className="th">Avant</th><th className="th">Après</th></tr></thead>
         <tbody>{FKEYS.map((k) => { const a = p.before?.[k], b = p.data[k], ch = String(a ?? '') !== String(b ?? ''); return (
-          <tr key={k} className={cx('tr', ch && 'bg-amber-50/70 dark:bg-amber-500/10')}><td className="td text-slate-500">{FLABEL[k]}</td><td className="td">{a ?? '—'}</td><td className={cx('td', ch && 'font-bold')}>{b ?? '—'}</td></tr>); })}</tbody></table>
+          <tr key={k} className={cx('tr', ch && 'bg-amber-50/70 dark:bg-amber-500/10')}><td className="td text-slate-500">{FLABEL[k]}</td><td className="td">{show(k, a) || '—'}</td><td className={cx('td', ch && 'font-bold')}>{show(k, b) || '—'}</td></tr>); })}</tbody></table>
     );
   }
   const src = p.op === 'delete' ? p.before : p.data;
-  return <dl className="grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2">{FKEYS.map((k) => <div key={k}><dt className="text-xs text-slate-500">{FLABEL[k]}</dt><dd className="font-semibold">{k === 'montant' ? `${fmt(src[k])} FCFA` : k === 'date' ? dfr(src[k]) : src[k] || '—'}</dd></div>)}</dl>;
+  return <dl className="grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2">{FKEYS.map((k) => <div key={k}><dt className="text-xs text-slate-500">{FLABEL[k]}</dt><dd className="font-semibold">{k === 'montant' ? `${fmt(src[k])} FCFA` : k === 'date' ? dfr(src[k]) : show(k, src[k]) || '—'}</dd></div>)}</dl>;
 }
 
 function Detail({ v, me, go, onClose, onChanged }) {

@@ -119,13 +119,14 @@ export function SolicitationForm({ partners, partnerId, sol, onClose, onSaved })
 
 // ---------- Encaissement d'une contribution (tranche) / correction ----------
 export function ContributionForm({ partners, sols, partnerId, sol, contribution, onClose, onSaved }) {
-  const { reload } = useData();
+  const { D, reload } = useData();
   const toast = useToast();
   const [rid] = useState(newId);
   const [v, setV] = useState({
     partner_id: partnerId || contribution?.partner_id || sol?.partner_id || '', solicitation_id: contribution?.solicitation_id || sol?.id || '',
     amount: contribution?.amount || '', received_date: contribution?.received_date || todayStr(), mode: contribution?.mode || FIN_MODES[0],
     motif: contribution?.motif || sol?.motif || '', notes: contribution?.notes || '', reason: '',
+    reference: contribution ? (D.finances.find((f) => f._contrib === contribution.id)?.reference || '') : '', // en correction : la référence de l’écriture actuelle
   });
   const [busy, setBusy] = useState(false);
   const [over, setOver] = useState(null);
@@ -164,6 +165,7 @@ export function ContributionForm({ partners, sols, partnerId, sol, contribution,
         <Field label="Date de réception"><input type="date" className="input" max={todayStr()} value={v.received_date} onChange={up('received_date')} /></Field>
         <Field label="Mode de paiement"><select className="input" value={v.mode} onChange={up('mode')}>{FIN_MODES.map((m) => <option key={m}>{m}</option>)}</select></Field>
         <Field label="Motif de la contribution *"><input className="input" value={v.motif} onChange={up('motif')} /></Field>
+        <Field label="Référence de la transaction (facultatif)" full><input className="input" placeholder="N° Mobile Money, de chèque ou de virement" maxLength={60} value={v.reference} onChange={up('reference')} /></Field>
         <Field label="Observation" full><input className="input" value={v.notes} onChange={up('notes')} /></Field>
         {contribution && <Field label="Motif de la correction * (conservé dans l’historique)" full><input className="input" value={v.reason} onChange={up('reason')} /></Field>}
         {over && (
