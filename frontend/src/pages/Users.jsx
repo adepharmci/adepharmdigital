@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { KeyRound, Pencil, ShieldOff, Trash2, UserCog, UserPlus } from 'lucide-react';
+import { Check, Copy, KeyRound, Pencil, ShieldOff, Trash2, UserCog, UserPlus } from 'lucide-react';
 import { api } from '../lib/api';
-import { ROLES, ROLE_OPTIONS, displayName } from '../lib/config';
+import { ROLES, ROLE_OPTIONS, displayName, ts } from '../lib/config';
 import { PAGES } from '../components/icons';
 import { Badge, Empty, Field, Modal, PageHero, useToast } from '../components/ui';
 
@@ -35,6 +35,16 @@ export default function Users({ me }) {
     try { await api('POST', '/api/users/' + encodeURIComponent(r2.user) + '/2fa/reset', { password: r2.pw }); toast('Double authentification réinitialisée : le compte la reconfigurera à sa prochaine connexion.'); setR2(null); load(); }
     catch (x) { toast(x.message, 'err'); }
   };
+  const [rc, setRc] = useState(null); // { user, pw, code, until } : code de réinitialisation du mot de passe (mot de passe oublié)
+  const issue = async (e) => {
+    e.preventDefault();
+    try { const r = await api('POST', '/api/users/' + encodeURIComponent(rc.user) + '/reset-code', { password: rc.pw }); setRc({ ...rc, pw: '', code: r.code, until: r.expires_at, minutes: r.minutes }); load(); }
+    catch (x) { toast(x.message, 'err'); }
+  };
+  const dismiss = async (name) => {
+    try { await api('DELETE', '/api/users/' + encodeURIComponent(name) + '/reset-code'); toast('Demande classée.'); load(); } catch (x) { toast(x.message, 'err'); }
+  };
+  const copy = async () => { try { await navigator.clipboard.writeText(rc.code); toast('Code copié.'); } catch { toast('Copie impossible : recopiez le code à la main.', 'err'); } };
   const remove = async (u) => {
     if (!confirm('Supprimer ce compte ?')) return;
     try { await api('DELETE', '/api/users/' + encodeURIComponent(u)); load(); } catch (x) { toast(x.message, 'err'); }
@@ -56,7 +66,11 @@ export default function Users({ me }) {
           <tbody>
             {(U || []).map((x) => (
               <tr key={x.username} className="tr">
-                <td className="td font-semibold text-slate-900 dark:text-white">{x.username}</td>
+                <td className="td font-semibold text-slate-900 dark:text-white">
+                  {x.username}
+                  {x.reset_code_active && <span className="mt-1 block"><Badge value={`Code remis, valable jusqu’à ${ts(x.reset_code_until).split(' ').pop()}`} t="blue" /></span>}
+                  {!x.reset_code_active && x.reset_requested && <span className="mt-1 block"><Badge value="Mot de passe oublié : demande en attente" t="amber" /></span>}
+                </td>
                 <td className="td">{displayName(x)}</td>
                 <td className="td"><Badge value={ROLES[x.role]} t={x.role === 'president' ? 'blue' : 'gray'} /></td>
                 <td className="td"><Badge value={x.twofa ? 'Active' : 'Non'} t={x.twofa ? 'green' : 'gray'} /></td>
@@ -66,6 +80,8 @@ export default function Users({ me }) {
                     {x.username === me.username ? <span className="text-xs text-slate-400">(vous)</span> : (
                       <>
                       {x.twofa && <button className="icon-btn" onClick={() => setR2({ user: x.username, pw: '' })} title="Réinitialiser la double authentification (téléphone perdu)"><ShieldOff className="size-4" /></button>}
+                      {(x.reset_requested || x.reset_code_active) && <button className="icon-btn" onClick={() => dismiss(x.username)} title="Classer la demande / annuler le code"><Check className="size-4" /></button>}
+                      <button className={x.reset_requested ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm'} onClick={() => setRc({ user: x.username, pw: '', code: '' })} title="Génère un code à usage unique à remettre à la personne"><KeyRound className="size-3.5" />Code de réinitialisation</button>
                       <button className="btn btn-ghost btn-sm" onClick={() => setRp({ user: x.username, pw: '' })}><KeyRound className="size-3.5" />Nouveau mot de passe</button>
                       <button className="icon-btn hover:!text-red-600" onClick={() => remove(x.username)} title="Supprimer"><Trash2 className="size-4" /></button>
                       </>
@@ -85,6 +101,23 @@ export default function Users({ me }) {
             <Field label="Votre mot de passe"><input type="password" className="input" autoFocus autoComplete="current-password" value={r2.pw} onChange={(e) => setR2({ ...r2, pw: e.target.value })} /></Field>
             <div className="flex justify-end gap-2"><button type="button" className="btn btn-ghost" onClick={() => setR2(null)}>Annuler</button><button className="btn btn-primary" disabled={!r2.pw}>Réinitialiser</button></div>
           </form>
+        )}
+      </Modal>
+      <Modal open={!!rc} onClose={() => setRc(null)} title={`Code de réinitialisation — ${rc?.user || ''}`} icon={KeyRound}>
+        {rc && !rc.code && (
+          <form onSubmit={issue} className="space-y-4">
+            <p className="text-sm text-slate-500">Un code à usage unique est généré pour <strong>{rc.user}</strong>. Il est valable 30 minutes et affiché une seule fois : remettez-le à la personne (en main propre, par téléphone ou par WhatsApp). Elle choisira elle-même son nouveau mot de passe, que vous ne connaîtrez pas. Confirmez avec <strong>votre</strong> mot de passe.</p>
+            <Field label="Votre mot de passe"><input type="password" className="input" autoFocus autoComplete="current-password" value={rc.pw} onChange={(e) => setRc({ ...rc, pw: e.target.value })} /></Field>
+            <div className="flex justify-end gap-2"><button type="button" className="btn btn-ghost" onClick={() => setRc(null)}>Annuler</button><button className="btn btn-primary" disabled={!rc.pw}>Générer le code</button></div>
+          </form>
+        )}
+        {rc && rc.code && (
+          <div className="space-y-4 text-center">
+            <p className="text-sm text-slate-500">À remettre à <strong>{rc.user}</strong>. Ce code ne sera plus affiché.</p>
+            <p className="rounded-2xl bg-slate-100 py-5 font-mono text-4xl font-extrabold tracking-[.25em] text-slate-900 select-all dark:bg-night-900 dark:text-white">{rc.code}</p>
+            <p className="text-xs text-slate-400">Valable {rc.minutes} minutes (jusqu’à {ts(rc.until).split(' ').pop()}), 5 essais maximum. Sur l’écran de connexion : « Mot de passe oublié ? » puis « J’ai un code ».</p>
+            <div className="flex flex-wrap justify-center gap-2"><button className="btn btn-ghost" onClick={copy}><Copy className="size-4" />Copier</button><button className="btn btn-ghost" onClick={() => window.open(`https://wa.me/?text=${encodeURIComponent(`Votre code de réinitialisation ADEPHARM : ${rc.code} (valable ${rc.minutes} minutes). Sur l’écran de connexion : « Mot de passe oublié ? » puis « J’ai un code ».`)}`, '_blank', 'noopener')}>WhatsApp</button><button className="btn btn-primary" onClick={() => setRc(null)}>Terminé</button></div>
+          </div>
         )}
       </Modal>
       <Modal open={!!rp} onClose={() => setRp(null)} title={`Nouveau mot de passe — ${rp?.user || ''}`} icon={KeyRound}>

@@ -74,3 +74,16 @@ export async function putPartnerPhoto(pid, file) {
   if (!r.ok) throw new Error(j.error || 'Erreur ' + r.status);
   return j;
 }
+
+// Import des membres : contrôle (confirm = false, rien n'est écrit) puis création (confirm = true, même fichier).
+export async function importMembers(file, confirm) {
+  const fd = new FormData();
+  fd.append('file', file);
+  if (confirm) fd.append('confirm', '1');
+  let r;
+  try { r = await fetch('/api/members/import', { method: 'POST', credentials: 'same-origin', body: fd }); }
+  catch { throw new Error('Serveur injoignable'); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || 'Erreur ' + r.status);
+  return j;
+}

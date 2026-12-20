@@ -47,7 +47,7 @@ def load_app(**env):
         os.environ.pop("DATABASE_URL", None)  # jamais de vraie base par accident : sans TEST_DATABASE_URL, on est toujours en SQLite temporaire
         base.update({"ADEPHARM_LOCAL": "1", "LOCAL_DB": os.path.join(tmp, "t.db")})
     base.update(env)
-    for k in ("RESET_2FA_USER",):
+    for k in ("RESET_2FA_USER", "RESET_PASSWORD_USER", "RESET_PASSWORD_NEW"):
         os.environ.pop(k, None)
     os.environ.update(base)
     sys.modules.pop("app", None)

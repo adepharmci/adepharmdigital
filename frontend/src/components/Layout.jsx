@@ -7,7 +7,7 @@ import { useTheme } from '../lib/theme';
 import { PAGES } from './icons';
 import { Logo, cx } from './ui';
 
-const MAIN = ['dash', 'val', 'membres', 'finances', 'rec', 'cot', 'rap', 'activites', 'partenaires', 'projets', 'courriers', 'reunions', 'ressources', 'arc'];
+const MAIN = ['dash', 'val', 'com', 'membres', 'finances', 'rec', 'cot', 'rap', 'activites', 'partenaires', 'projets', 'courriers', 'reunions', 'ressources', 'arc'];
 
 // Libellé d'une page selon la fonction : le trésorier « suit » ses demandes, le président les « valide »
 export const pageLabel = (k, me) => (k === 'val' && me.role === 'tresorier' ? 'Suivi des validations' : PAGES[k].label);
@@ -15,10 +15,10 @@ export const pageLabel = (k, me) => (k === 'val' && me.role === 'tresorier' ? 'S
 export function Sidebar({ me, tab, go, open, onClose }) {
   const { logo, notif } = useData();
   const role = me.role;
-  const main = MAIN.filter((k) => !hidden(k, role) && (k !== 'val' || ['president', 'tresorier'].includes(role) || me.decider));
+  const main = MAIN.filter((k) => !hidden(k, role) && (k !== 'val' || ['president', 'tresorier'].includes(role) || me.decider) && (k !== 'com' || ['president', 'tresorier'].includes(role) || !!me.commissions?.length));
   const admin = role === 'president' ? ['gov', 'aud', 'usr', 'vault', 'set', 'sav'] : ['sav'];
   // pastille : demandes à traiter (président / délégué) ou décisions non lues (trésorier)
-  const badge = (k) => (k !== 'val' ? 0 : role === 'tresorier' ? notif.items.filter((n) => !n.read_at && n.kind.startsWith('validation')).length : notif.pending);
+  const badge = (k) => (k === 'com' ? notif.items.filter((n) => !n.read_at && n.kind.startsWith('commission')).length : k !== 'val' ? 0 : role === 'tresorier' ? notif.items.filter((n) => !n.read_at && n.kind.startsWith('validation')).length : notif.pending);
   const Item = ({ k }) => {
     const { icon: Icon } = PAGES[k];
     const label = pageLabel(k, me);
@@ -119,7 +119,7 @@ function GlobalSearch({ role, go }) {
   );
 }
 
-const NOTIF_STYLE = { validation_demande: 'bg-amber-500', validation_approuvee: 'bg-emerald-500', validation_refusee: 'bg-red-500', financiere: 'bg-violet-500', delegation: 'bg-blue-500', mandat: 'bg-brand-500' };
+const NOTIF_STYLE = { validation_demande: 'bg-amber-500', validation_approuvee: 'bg-emerald-500', validation_refusee: 'bg-red-500', financiere: 'bg-violet-500', delegation: 'bg-blue-500', mandat: 'bg-brand-500', mdp_oublie: 'bg-amber-500', commission: 'bg-violet-500', commission_requete: 'bg-violet-500', commission_bilan: 'bg-violet-500' };
 const ago = (n) => { const d = Math.max(0, Date.now() / 1000 - n); return d < 90 ? 'à l’instant' : d < 3600 ? `il y a ${Math.round(d / 60)} min` : d < 86400 ? `il y a ${Math.round(d / 3600)} h` : new Date(n * 1000).toLocaleDateString('fr-FR'); };
 
 function Bell_({ me, go }) {
@@ -145,6 +145,8 @@ function Bell_({ me, go }) {
     setOpen(false);
     if (n.ref_type === 'validation') go('val', { vid: n.ref_id });
     else if (n.ref_type === 'finances') go('finances');
+    else if (n.ref_type === 'commission') go('com', { cid: n.ref_id });
+    else if (n.ref_type === 'user') go('usr');
     else go(me.role === 'president' ? 'gov' : 'val');
   };
   const total = notif.unread + items.length;

@@ -334,5 +334,188 @@ class PhotosPartenaires(unittest.TestCase):
         self.assertEqual(self.lec.get(f"/api/partners/{self.pid}/photo").status_code, 404)
 
 
+class SiteVitrineActivites(unittest.TestCase):
+    """Les activités publiées par le président alimentent le site vitrine : champs publics seulement, aucune fuite, aucune activité non validée."""
+
+    def setUp(self):
+        self.e = Env()
+        self.pres = self.e.pres
+        self.con = self.e.user("contr1", "contributeur")
+        self.anon = self.e.m.app.test_client()
+        self.base = {"nom": "Campagne santé", "date": "2999-01-10", "heure": "10h00", "lieu": "Abidjan, Cocody", "statut": "Confirmée", "presents": 35,
+                     "categorie": "Sensibilisation", "audience": "Entrée libre", "lien": "https://wa.me/2250700000000", "description": "Des bénévoles vont à la rencontre de la population."}
+
+    def creer(self, client=None, **kw):
+        r = (client or self.pres).post("/api/c/activites", json={**self.base, **kw})
+        self.assertEqual(r.status_code, 201, r.get_json())
+        return r.get_json()["id"]
+
+    def publiques(self):
+        return self.anon.get("/api/public/activites").get_json()
+
+    def test_seule_une_activite_publiee_par_le_president_est_visible(self):
+        self.creer(publie="Non")
+        self.assertEqual(self.publiques(), [])
+        aid = self.creer(publie="Oui", nom="Visible")
+        self.assertEqual([a["id"] for a in self.publiques()], [aid])
+        self.creer(client=self.con, publie="Oui", nom="Tentative d'un contributeur")
+        self.assertEqual([a["nom"] for a in self.publiques()], ["Visible"])
+
+    def test_champs_publics_uniquement_et_acces_depuis_un_autre_site(self):
+        self.creer(publie="Oui")
+        r = self.anon.get("/api/public/activites")
+        self.assertEqual(r.headers["Access-Control-Allow-Origin"], "*")
+        self.assertIn("max-age=60", r.headers["Cache-Control"])
+        a = r.get_json()[0]
+        self.assertEqual(sorted(a), sorted(["id", "nom", "categorie", "date", "heure", "lieu", "statut", "audience", "lien", "description", "a_venir"]))
+        for interdit in ("35", "presents", "publie"):
+            self.assertNotIn(interdit, r.get_data(as_text=True), interdit)
+        self.assertEqual(self.anon.get("/api/data").status_code, 401)  # la base elle-même reste fermée
+
+    def test_annulee_ou_retiree_disparait(self):
+        aid = self.creer(publie="Oui")
+        self.pres.put(f"/api/c/activites/{aid}", json={**self.base, "publie": "Oui", "statut": "Annulée"})
+        self.assertEqual(self.publiques(), [])
+        self.pres.put(f"/api/c/activites/{aid}", json={**self.base, "publie": "Oui"})
+        self.assertEqual(len(self.publiques()), 1)
+        self.pres.delete(f"/api/c/activites/{aid}")
+        self.assertEqual(self.publiques(), [])
+
+    def test_a_venir_d_abord_puis_passees_recentes_en_premier(self):
+        for nom, date in (("Passée ancienne", "2020-01-01"), ("Future lointaine", "2998-06-01"), ("Passée récente", "2021-05-01"), ("Future proche", "2997-01-01")):
+            self.creer(publie="Oui", nom=nom, date=date)
+        self.assertEqual([a["nom"] for a in self.publiques()], ["Future proche", "Future lointaine", "Passée récente", "Passée ancienne"])
+        self.assertEqual([a["a_venir"] for a in self.publiques()], [True, True, False, False])
+
+    def test_modifier_une_activite_publiee_la_remet_hors_ligne_sauf_champ_interne(self):
+        aid = self.creer(publie="Oui")
+        self.assertEqual(self.con.put(f"/api/c/activites/{aid}", json={**self.base, "publie": "Oui", "presents": 80}).status_code, 200)
+        self.assertEqual(len(self.publiques()), 1)  # « présents » est interne : l'activité reste en ligne
+        r = self.con.put(f"/api/c/activites/{aid}", json={**self.base, "publie": "Oui", "lieu": "Autre lieu"})
+        self.assertEqual(r.get_json()["publie"], "Non")
+        self.assertEqual(self.publiques(), [])
+        self.assertIn("Activité retirée du site public", str(self.pres.get("/api/audit").get_json()))
+        self.pres.put(f"/api/c/activites/{aid}", json={**self.base, "publie": "Oui", "lieu": "Autre lieu"})
+        self.assertEqual(self.publiques()[0]["lieu"], "Autre lieu")
+
+    def test_un_contributeur_ne_peut_pas_publier_une_activite_existante(self):
+        aid = self.creer(publie="Non")
+        self.con.put(f"/api/c/activites/{aid}", json={**self.base, "publie": "Oui"})
+        self.assertEqual(self.publiques(), [])
+
+    def test_lien_https_uniquement_et_textes_bornes(self):
+        for mauvais in ("javascript:alert(1)", "http://exemple.org", "data:text/html,x", "//exemple.org"):
+            self.creer(publie="Oui", nom="X" + mauvais[:3], lien=mauvais)
+        self.assertTrue(all(a["lien"] == "" for a in self.publiques()))
+        self.creer(publie="Oui", nom="Longue", description="a" * 5000, categorie="c" * 200, heure="h" * 100)
+        longue = next(a for a in self.publiques() if a["nom"] == "Longue")
+        self.assertEqual((len(longue["description"]), len(longue["categorie"]), len(longue["heure"])), (1500, 40, 20))
+
+    def test_anciennes_activites_sans_les_nouveaux_champs_restent_valides(self):
+        self.e.m.store.add("activites", "ancienne", {"nom": "Ancienne", "date": "2024-03-01", "lieu": "Plateau", "statut": "Réalisée", "presents": 12}, "t")
+        self.assertEqual(self.publiques(), [])  # jamais publiée par défaut
+        lignes = {x["id"]: x for x in self.pres.get("/api/data").get_json()["activites"]}
+        self.assertEqual(lignes["ancienne"]["nom"], "Ancienne")
+
+
+class SiteVitrinePartenaires(unittest.TestCase):
+    """Les partenaires actifs publiés par le président alimentent le site vitrine, avec leur logo : jamais leurs coordonnées ni leurs montants."""
+    PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+
+    def setUp(self):
+        self.e = Env()
+        self.pres = self.e.pres
+        self.con = self.e.user("contr1", "contributeur")
+        self.anon = self.e.m.app.test_client()
+        self.base = {"nom": "Pharma Plus", "type": "Entreprise", "contact": "M. Koné", "telephone": "0700112233", "email": "k@pharmaplus.ci", "statut": "Actif",
+                     "apport": 500000, "description": "Mécène de nos campagnes de santé.", "site": "https://pharmaplus.ci"}
+
+    def creer(self, client=None, **kw):
+        r = (client or self.pres).post("/api/c/partenaires", json={**self.base, **kw})
+        self.assertEqual(r.status_code, 201, r.get_json())
+        return r.get_json()["id"]
+
+    def logo(self, pid, client=None, png=None):
+        import io
+        return (client or self.pres).put(f"/api/partners/{pid}/photo", data={"file": (io.BytesIO(png or self.PNG), "logo.png")}, content_type="multipart/form-data")
+
+    def publics(self):
+        return self.anon.get("/api/public/partenaires").get_json()
+
+    def test_seul_un_partenaire_actif_publie_par_le_president_est_visible(self):
+        self.creer(publie="Non", nom="Brouillon")
+        self.creer(client=self.con, publie="Oui", nom="Tentative d'un contributeur")
+        for statut in ("En discussion", "Terminé", "Inactif"):
+            self.creer(publie="Oui", nom="Pas actif " + statut, statut=statut)
+        self.assertEqual(self.publics(), [])
+        pid = self.creer(publie="Oui")
+        self.assertEqual([p["id"] for p in self.publics()], [pid])
+
+    def test_aucune_coordonnee_ni_montant_ne_fuit(self):
+        self.creer(publie="Oui")
+        r = self.anon.get("/api/public/partenaires")
+        self.assertEqual(r.headers["Access-Control-Allow-Origin"], "*")
+        self.assertIn("max-age=60", r.headers["Cache-Control"])
+        self.assertEqual(sorted(r.get_json()[0]), ["description", "id", "logo", "nom", "site", "type"])
+        texte = r.get_data(as_text=True)
+        for secret in ("0700112233", "k@pharmaplus.ci", "Koné", "500000", "apport", "contact"):
+            self.assertNotIn(secret, texte, secret)
+
+    def test_logo_servi_seulement_pour_un_partenaire_public(self):
+        pid = self.creer(publie="Oui")
+        self.assertEqual(self.publics()[0]["logo"], "")
+        self.assertEqual(self.anon.get(f"/api/public/partenaires/{pid}/logo").status_code, 404)  # pas de logo enregistré
+        self.assertEqual(self.logo(pid).status_code, 200)
+        url = self.publics()[0]["logo"]
+        self.assertRegex(url, rf"^http://localhost/api/public/partenaires/{pid}/logo\?v=[0-9a-f]{{8}}$")
+        r = self.anon.get(url.replace("http://localhost", ""))
+        self.assertEqual((r.status_code, r.mimetype), (200, "image/png"))
+        self.assertIn("max-age=3600", r.headers["Cache-Control"])
+        self.assertEqual(self.anon.get(f"/api/public/partenaires/{pid}/logo", headers={"If-None-Match": r.headers["ETag"]}).status_code, 304)
+        self.pres.put(f"/api/c/partenaires/{pid}", json={**self.base, "publie": "Non"})
+        self.assertEqual(self.anon.get(f"/api/public/partenaires/{pid}/logo").status_code, 404)  # retiré du site : logo inaccessible aussi
+        self.assertEqual(self.anon.get("/api/public/partenaires/inconnu/logo").status_code, 404)
+        self.assertEqual(self.anon.get(f"/api/partners/{pid}/photo").status_code, 401)  # la route interne reste fermée
+
+    def test_changer_le_logo_par_un_non_president_retire_le_partenaire_du_site(self):
+        pid = self.creer(publie="Oui")
+        self.logo(pid)
+        v1 = self.publics()[0]["logo"]
+        self.assertEqual(self.logo(pid, client=self.con).status_code, 200)
+        self.assertEqual(self.publics(), [])
+        self.assertIn("Partenaire retiré du site public", str(self.pres.get("/api/audit").get_json()))
+        self.pres.put(f"/api/c/partenaires/{pid}", json={**self.base, "publie": "Oui"})
+        self.assertNotEqual(self.publics()[0]["logo"], v1)  # nouvelle version : le cache du site se renouvelle
+        self.assertEqual(self.logo(pid, png=self.PNG + b"1").status_code, 200)  # le président peut changer le logo sans le retirer
+        self.assertEqual(len(self.publics()), 1)
+        self.assertEqual(self.con.delete(f"/api/partners/{pid}/photo").status_code, 200)
+        self.assertEqual(self.publics(), [])
+
+    def test_modifier_le_texte_public_retire_mais_pas_le_contact(self):
+        pid = self.creer(publie="Oui")
+        self.assertEqual(self.con.put(f"/api/c/partenaires/{pid}", json={**self.base, "publie": "Oui", "telephone": "0100000000", "apport": 1}).status_code, 200)
+        self.assertEqual(len(self.publics()), 1)  # coordonnées internes : rien ne change en ligne
+        r = self.con.put(f"/api/c/partenaires/{pid}", json={**self.base, "publie": "Oui", "description": "Nouveau texte"})
+        self.assertEqual(r.get_json()["publie"], "Non")
+        self.assertEqual(self.publics(), [])
+        self.con.put(f"/api/c/partenaires/{pid}", json={**self.base, "publie": "Oui", "description": "Nouveau texte"})
+        self.assertEqual(self.publics(), [])  # un contributeur ne peut pas republier
+
+    def test_site_en_https_uniquement_et_tri_alphabetique(self):
+        self.creer(publie="Oui", nom="zèbre SARL", site="javascript:alert(1)")
+        self.creer(publie="Oui", nom="Alpha", site="http://alpha.ci")
+        self.creer(publie="Oui", nom="beta", site="https://beta.ci", description="d" * 3000)
+        res = self.publics()
+        self.assertEqual([p["nom"] for p in res], ["Alpha", "beta", "zèbre SARL"])
+        self.assertEqual([p["site"] for p in res], ["", "https://beta.ci", ""])
+        self.assertEqual(len(res[1]["description"]), 1000)
+
+    def test_anciens_partenaires_sans_les_nouveaux_champs_restent_valides(self):
+        self.e.m.store.add("partenaires", "ancien", {"nom": "Ancien", "type": "Institution", "statut": "Actif", "apport": 0}, "t")
+        self.assertEqual(self.publics(), [])
+        ligne = {x["id"]: x for x in self.pres.get("/api/data").get_json()["partenaires"]}["ancien"]
+        self.assertEqual(ligne["nom"], "Ancien")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -22,14 +22,16 @@ import Receipts from './pages/Receipts';
 import Cotisations from './pages/Cotisations';
 import Reports from './pages/Reports';
 import Partners from './pages/Partners';
+import Commissions from './pages/Commissions';
 import { PrintProvider } from './components/PrintPortal';
 import Settings from './pages/Settings';
 import TwoFactor from './components/TwoFactor';
 
 function Page({ view, me, go }) {
-  const { tab, pid, q, add, vid, kind, memberId, period } = view;
+  const { tab, pid, q, add, vid, kind, memberId, period, cid } = view;
   if (tab === 'dash') return <Dashboard me={me} go={go} />;
   if (tab === 'val' && (['president', 'tresorier'].includes(me.role) || me.decider)) return <Validations me={me} go={go} vid={vid} />;
+  if (tab === 'com' && (['president', 'tresorier'].includes(me.role) || me.commissions?.length)) return <Commissions me={me} go={go} cid={cid} />;
   if (tab === 'gov' && me.role === 'president') return <Governance me={me} />;
   if (tab === 'vault' && me.role === 'president') return <Vault />;
   if (tab === 'rec' && ['president', 'tresorier'].includes(me.role)) return <Receipts me={me} kind={kind} memberId={memberId} period={period} />;
@@ -55,7 +57,7 @@ function Shell({ me: me0, onLogout }) {
   const [view, setView] = useState({ tab: 'dash', pid: null, q: '', add: false, vid: null, kind: null, n: 0 });
   const [menu, setMenu] = useState(false);
   const go = useCallback((tab, o = {}) => {
-    setView((v) => ({ tab, pid: o.pid || null, q: o.q || '', add: !!o.add, vid: o.vid || null, kind: o.kind || null, memberId: o.memberId || null, period: o.period || null, n: v.n + 1 }));
+    setView((v) => ({ tab, pid: o.pid || null, q: o.q || '', add: !!o.add, vid: o.vid || null, kind: o.kind || null, memberId: o.memberId || null, period: o.period || null, cid: o.cid || null, n: v.n + 1 }));
     window.scrollTo({ top: 0 });
   }, []);
   const activeTab = view.tab;

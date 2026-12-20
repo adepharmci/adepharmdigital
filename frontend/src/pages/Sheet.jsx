@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
-import { Globe, EyeOff, Handshake as HandshakeIcon, Lock, ShieldCheck, Paperclip, Pencil, Plus, Receipt, RefreshCw, Search, Trash2, UserPlus } from 'lucide-react';
+import { FileSpreadsheet, Globe, EyeOff, Handshake as HandshakeIcon, Lock, ShieldCheck, Paperclip, Pencil, Plus, Receipt, RefreshCw, Search, Trash2, UserPlus } from 'lucide-react';
 import { Banknote, Coins, Handshake, Wallet } from 'lucide-react';
 import { api } from '../lib/api';
 import { DEF, dfr, fmt, todayStr } from '../lib/config';
@@ -8,6 +8,7 @@ import { useData } from '../lib/data';
 import { PAGES } from '../components/icons';
 import DocsModal from '../components/DocsModal';
 import ValidationForm from '../components/ValidationForm';
+import MemberImport from '../components/MemberImport';
 import { Badge, Chips, Empty, Field, FieldInput, Modal, PageHero, Progress, StatCard, cx, useToast } from '../components/ui';
 
 export const psum = (T, type) => T.filter((t) => t.type === type).reduce((s, t) => s + (+t.montant || 0), 0);
@@ -16,7 +17,7 @@ export const plural = (n, w) => `${n} ${w}${n > 1 ? 's' : ''}`;
 const blank = (fields, tab) => Object.fromEntries(fields.map(([k, , ty]) => [k, Array.isArray(ty) ? ty[0] : ty === 'd' && tab === 'finances' ? todayStr() : '']));
 
 export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
-  const { D, FC, add, set, del } = useData();
+  const { D, FC, add, set, del, reload } = useData();
   const toast = useToast();
   const [title, fields] = DEF[tab];
   const role = me.role, isPres = role === 'president';
@@ -40,6 +41,7 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
   const can = isFin ? !!me.finance_write : role !== 'lecteur';
   const canDel = isFin ? !!me.finance_write : isPres;
   const [vform, setVform] = useState(null);
+  const [imp, setImp] = useState(false);
   const isMem = tab === 'membres';
   // Adhésions et cotisations : réservées à la trésorerie ; le reste de la fiche reste modifiable
   const visibleField = (k) => !(k === 'publie' && !isPres)
@@ -55,6 +57,8 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
   const fo = fields.find((f) => f[0] === FK)?.[2];
   const first = fields[0][0];
   const P = PAGES[tab];
+  const cols = fields.filter(([k]) => !(tab === 'activites' && ['heure', 'audience', 'lien', 'description'].includes(k))); // colonnes du tableau (le formulaire garde tous les champs)
+  const publiable = tab === 'projets' || tab === 'activites';
 
   const A = useMemo(() => D[tab].filter((x) => `${JSON.stringify(x)} ${tab === 'finances' ? projName(x.projet) : ''}`.toLowerCase().includes(q.toLowerCase())), [D, tab, q]); // eslint-disable-line react-hooks/exhaustive-deps
   const L = A.filter((x) => !sf || x[FK] === sf);
@@ -73,7 +77,7 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
     try {
       const before = form.id ? D[tab].find((x) => x.id === form.id) : null;
       const saved = form.id ? await set(tab, form.id, o) : await add(tab, o);
-      if (tab === 'projets' && before?.publie === 'Oui' && saved.publie !== 'Oui') toast('Projet modifié : il est retiré du site public jusqu’à validation du président.');
+      if (publiable && before?.publie === 'Oui' && saved.publie !== 'Oui') toast(`${tab === 'projets' ? 'Projet modifié' : 'Activité modifiée'} : ${tab === 'projets' ? 'il est retiré' : 'elle est retirée'} du site public jusqu’à validation du président.`);
       else toast(form.id ? 'Modifications enregistrées.' : 'Ajouté avec succès.');
       setForm(null);
     } catch (x) {
@@ -102,7 +106,8 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
     if (isFin && row._contrib) { ctbLock(row); return; }
     if (isFin && row._recu) { recuLock(row); return; } if (isFin && row._val) setVform({ kind: 'modification', target: row.id }); else openForm(row); };
   const togglePublish = async (r) => {
-    try { await set('projets', r.id, { ...r, publie: r.publie === 'Oui' ? 'Non' : 'Oui' }); toast(r.publie === 'Oui' ? 'Projet retiré du site public.' : 'Projet publié sur le site public.'); }
+    const what = tab === 'projets' ? 'Projet' : 'Activité';
+    try { await set(tab, r.id, { ...r, publie: r.publie === 'Oui' ? 'Non' : 'Oui' }); toast(r.publie === 'Oui' ? `${what} retiré${tab === 'projets' ? '' : 'e'} du site public.` : `${what} publié${tab === 'projets' ? '' : 'e'} sur le site public.`); }
     catch (x) { toast(x.message, 'err'); }
   };
 
@@ -128,6 +133,7 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
         {isFin && role === 'tresorier' && <button className="btn bg-white/15 text-white ring-1 ring-white/30 hover:bg-white/25" onClick={() => setVform({})}><ShieldCheck className="size-4" />Demande de validation</button>}
         {isMem && me.finance_write && <button className="btn bg-white text-brand-600 shadow-lg hover:bg-blue-50" onClick={() => go('rec', { kind: 'adhesion' })}><UserPlus className="size-4" />Nouvelle adhésion</button>}
         {isMem && me.finance_write && <button className="btn bg-white/15 text-white ring-1 ring-white/30 hover:bg-white/25" onClick={() => openForm(null)}><Plus className="size-4" />Ancien membre</button>}
+        {isMem && me.finance_write && <button className="btn bg-white/15 text-white ring-1 ring-white/30 hover:bg-white/25" onClick={() => setImp(true)}><FileSpreadsheet className="size-4" />Importer Excel</button>}
         {!isMem && can && <button className="btn bg-white text-brand-600 shadow-lg hover:bg-blue-50" onClick={() => openForm(null)}><Plus className="size-4" />Ajouter</button>}
       </PageHero>
       {isMem && !me.finance_write && (
@@ -168,7 +174,7 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
       <motion.div initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} className="card scroll-thin overflow-x-auto">
         <table className="w-full min-w-max">
           <thead><tr>
-            {fields.map((f) => <th key={f[0]} className="th">{f[1]}</th>)}
+            {cols.map((f) => <th key={f[0]} className="th">{f[1]}</th>)}
             {isPartner && <><th className="th">Reçu (FCFA)</th><th className="th">Transactions</th></>}
             {showBud && <th className="th">Dépensé / budget</th>}
             <th className="th">Docs</th>{can && <th className="th sticky-act" />}
@@ -176,7 +182,7 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
           <tbody>
             {L.map((x) => (
               <tr key={x.id} className="tr">
-                {fields.map((f) => <td key={f[0]} className="td">{cell(x, f)}</td>)}
+                {cols.map((f) => <td key={f[0]} className="td">{cell(x, f)}</td>)}
                 {isPartner && <><td className="td">{fmt(psum(tx(x.id), 'Apport reçu'))}</td><td className="td">{tx(x.id).length}</td></>}
                 {showBud && <td className="td">{(() => { const b = budOf(x.id); if (!b) return <span className="text-slate-400">—</span>; return (
                   <button className="block min-w-44 cursor-pointer text-left" onClick={() => setLedger(x)} title="Voir les écritures de ce projet">
@@ -188,7 +194,7 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
                   <td className="td sticky-act"><div className="flex items-center justify-end gap-1">
                     {isMem && me.finance_write && <button className="icon-btn text-brand-500" onClick={() => go('rec', { kind: 'cotisation', memberId: x.id })} title="Renouveler la cotisation (reçu)"><RefreshCw className="size-4" /></button>}
                     <button className="icon-btn" onClick={() => editRow(x)} title={isFin && x._val ? 'Demander une modification' : 'Modifier'}><Pencil className="size-4" /></button>
-                    {tab === 'projets' && isPres && <button className="icon-btn" onClick={() => togglePublish(x)} title={x.publie === 'Oui' ? 'Retirer du site' : 'Publier sur le site'}>{x.publie === 'Oui' ? <EyeOff className="size-4" /> : <Globe className="size-4" />}</button>}
+                    {publiable && isPres && <button className="icon-btn" onClick={() => togglePublish(x)} title={x.publie === 'Oui' ? 'Retirer du site' : 'Publier sur le site'}>{x.publie === 'Oui' ? <EyeOff className="size-4" /> : <Globe className="size-4" />}</button>}
                     {canDel && <button className="icon-btn hover:!text-red-600" onClick={() => remove(x)} title={isFin && x._val ? 'Demander l’annulation' : 'Supprimer'}><Trash2 className="size-4" /></button>}
                   </div></td>
                 )}
@@ -242,6 +248,7 @@ export default function Sheet({ tab, me, go, initialQ = '', openAdd = false }) {
           );
         })()}
       </Modal>
+      {imp && <MemberImport onClose={() => setImp(false)} onDone={() => { setImp(false); reload().catch(() => {}); }} />}
       {vform && <ValidationForm preset={vform} onClose={() => setVform(null)} onDone={() => go('val')} />}
       {docs && <DocsModal module={tab} refId={docs.id} title={docs[first] || 'Documents'} me={me} onClose={() => setDocs(null)} />}
     </div>

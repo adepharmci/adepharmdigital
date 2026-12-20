@@ -3,7 +3,7 @@
 export const DEF = {
   membres: ['Membres', [['nom', 'Nom', 't'], ['prenoms', 'Prénoms', 't'], ['promotion', 'Promotion', 't'], ['telephone', 'Téléphone', 't'], ['fonction', 'Fonction', 't'], ['statut', 'Statut', ['Actif', 'Inactif', 'Suspendu', 'Ancien membre']], ['attendu', 'Cotisation attendue (FCFA)', 'n'], ['paye', 'Cotisation payée (FCFA)', 'n'], ['date_adhesion', 'Date d’adhésion', 'd'], ['exercice', 'Exercice de la cotisation', 't']]],
   finances: ['Finances', [['date', 'Date', 'd'], ['type', 'Type', ['Recette', 'Dépense']], ['categorie', 'Catégorie', 't'], ['montant', 'Montant (FCFA)', 'n'], ['libelle', 'Libellé', 't'], ['mode', 'Paiement', ['Espèces', 'Orange Money', 'MTN Money', 'Wave', 'Virement', 'Chèque']], ['reference', 'Référence (n° de transaction, chèque…)', 't'], ['projet', 'Projet', 'p']]],
-  activites: ['Activités', [['nom', 'Activité', 't'], ['date', 'Date', 'd'], ['lieu', 'Lieu', 't'], ['statut', 'Statut', ['Prévue', 'Confirmée', 'Réalisée', 'Reportée', 'Annulée']], ['presents', 'Présents', 'n']]],
+  activites: ['Activités', [['nom', 'Activité', 't'], ['date', 'Date', 'd'], ['heure', 'Heure (ex. 10h00)', 't'], ['lieu', 'Lieu', 't'], ['statut', 'Statut', ['Prévue', 'Confirmée', 'Réalisée', 'Reportée', 'Annulée']], ['presents', 'Présents', 'n'], ['categorie', 'Catégorie (site)', 't'], ['audience', 'Public concerné (site)', 't'], ['lien', 'Lien d’inscription (https, facultatif)', 't'], ['description', 'Description publique', 'x'], ['publie', 'Publié sur le site', ['Non', 'Oui']]]],
   partenaires: ['Partenaires', [['nom', 'Partenaire / organisation', 't'], ['type', 'Type', ['Institution', 'Entreprise', 'ONG / Association', 'Particulier', 'Autre']], ['contact', 'Personne à contacter', 't'], ['telephone', 'Téléphone', 't'], ['email', 'Email', 't'], ['statut', 'Statut', ['Actif', 'En discussion', 'Terminé', 'Inactif']], ['apport', 'Engagement prévu (FCFA)', 'n']]],
   projets: ['Projets', [['nom', 'Projet', 't'], ['responsable', 'Responsable', 't'], ['echeance', 'Échéance', 'd'], ['statut', 'Statut', ['À planifier', 'En cours', 'En attente', 'Terminée', 'Annulée']], ['avancement', 'Avancement (%)', 'n'], ['budget', 'Budget (FCFA)', 'n'], ['lieu', 'Lieu', 't'], ['description', 'Description publique', 'x'], ['image', 'Image (lien https, facultatif)', 't'], ['publie', 'Publié sur le site', ['Non', 'Oui']]]],
   courriers: ['Courrier', [['objet', 'Objet', 't'], ['type', 'Type', ['Arrivée', 'Départ']], ['date', 'Date', 'd'], ['reference', 'N° / référence', 't'], ['correspondant', 'Expéditeur / destinataire', 't'], ['statut', 'Statut', ['À traiter', 'En cours', 'Traité', 'Archivé']]]],
@@ -76,3 +76,10 @@ export const VSTATUS = {
 };
 export const ts = (n) => (n ? new Date(n * 1000).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : '—');
 export const FIN_MODES = ['Espèces', 'Orange Money', 'MTN Money', 'Wave', 'Virement', 'Chèque'];
+
+// Commissions : requêtes de financement et bilans d'activité
+export const CSTATUS = {
+  brouillon: ['Brouillon', 'gray'], en_attente: ['En attente de la trésorerie', 'amber'], a_preciser: ['Précisions demandées', 'purple'],
+  en_validation: ['En validation du président', 'blue'], accordee: ['Accordée', 'green'], refusee: ['Refusée', 'red'], annulee: ['Retirée', 'gray'],
+};
+export const RSTATUS = { brouillon: ['Brouillon', 'gray'], soumis: ['Envoyé au président', 'amber'], a_corriger: ['Correction demandée', 'purple'], pris_en_compte: ['Pris en compte', 'green'] };

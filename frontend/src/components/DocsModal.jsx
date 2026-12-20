@@ -36,7 +36,7 @@ export function FileRow({ f, refLabel, canDelete, onRemove }) {
   );
 }
 
-export default function DocsModal({ module, refId, title, me, onClose }) {
+export default function DocsModal({ module, refId, title, me, onClose, canUpload, canDelete }) {
   const { reload } = useData();
   const toast = useToast();
   const [list, setList] = useState(null);
@@ -66,9 +66,9 @@ export default function DocsModal({ module, refId, title, me, onClose }) {
       <div className="space-y-2">
         {list === null && <p className="py-6 text-center text-sm text-slate-400">Chargement…</p>}
         {list && !list.length && <p className="py-6 text-center text-sm text-slate-400">Aucun document pour le moment.</p>}
-        {list && list.map((f) => <FileRow key={f.id} f={f} canDelete={me.role === 'president'} onRemove={remove} />)}
+        {list && list.map((f) => <FileRow key={f.id} f={f} canDelete={canDelete ?? me.role === 'president'} onRemove={remove} />)}
       </div>
-      {me.role !== 'lecteur' && (module !== 'finances' || me.finance_write) && (
+      {(canUpload ?? (me.role !== 'lecteur' && (module !== 'finances' || me.finance_write))) && (
         <form onSubmit={send} className="mt-6 grid gap-3 rounded-2xl bg-slate-50 p-4 sm:grid-cols-2 dark:bg-night-900">
           <input type="file" accept={ACCEPT} className="input sm:col-span-2" onChange={(e) => setFile(e.target.files[0] || null)} />
           <input className="input" placeholder="Note (facultatif)" value={note} onChange={(e) => setNote(e.target.value)} />

@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
 import { Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { Banknote, CheckCircle2, Clock, Coins, HandCoins, Handshake, Pencil, PiggyBank, Plus, Search, Send, Trash2, Undo2, XCircle } from 'lucide-react';
+import { Banknote, CheckCircle2, Clock, Coins, Globe, HandCoins, Handshake, Pencil, PiggyBank, Plus, Search, Send, Trash2, Undo2, XCircle } from 'lucide-react';
 import { api } from '../lib/api';
 import { dfr, fmt, ts } from '../lib/config';
 import { useData } from '../lib/data';
@@ -38,7 +38,7 @@ function PartnerCard({ p, v, s, i, onOpen }) {
       <div className="relative p-5 pt-6">
         <div className="flex items-center gap-4">
           <Avatar p={p} v={v} size="size-16" />
-          <div className="min-w-0"><h3 className="truncate text-lg font-extrabold text-slate-900 dark:text-white">{p.nom}</h3><p className="truncate text-xs font-semibold text-slate-500">{p.type}{p.contact ? ` · ${p.contact}` : ''}</p><div className="mt-1.5"><Badge value={p.statut} /></div></div>
+          <div className="min-w-0"><h3 className="truncate text-lg font-extrabold text-slate-900 dark:text-white">{p.nom}</h3><p className="truncate text-xs font-semibold text-slate-500">{p.type}{p.contact ? ` · ${p.contact}` : ''}</p><div className="mt-1.5 flex flex-wrap items-center gap-1.5"><Badge value={p.statut} />{p.publie === 'Oui' && <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300" title="Affiché sur le site web"><Globe className="size-3" />Sur le site</span>}</div></div>
         </div>
         <dl className="mt-5 grid grid-cols-3 gap-2 text-center">
           {[['Sollicité', s.requested], ['Promis', s.promised], ['Encaissé', s.collected]].map(([l, n], k) => (
@@ -207,7 +207,7 @@ export default function Partners({ me, go, q: q0 = '' }) {
         </div>
       )}
 
-      <PartnerModals form={form} setForm={setForm} partners={D.partenaires} sols={sols} photos={photos} onChanged={reload} />
+      <PartnerModals form={form} setForm={setForm} partners={D.partenaires} sols={sols} photos={photos} me={me} onChanged={reload} />
     </div>
   );
 }

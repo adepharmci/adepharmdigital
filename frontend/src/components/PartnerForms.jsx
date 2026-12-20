@@ -9,10 +9,10 @@ import { Empty, Field, Modal, useToast } from './ui';
 const newId = () => (window.crypto?.randomUUID ? window.crypto.randomUUID() : `${Date.now()}-${Math.random()}`);
 
 // ---------- Fiche partenaire + photo / logo ----------
-export function PartnerForm({ partner, photoV, onClose, onSaved }) {
+export function PartnerForm({ partner, photoV, me, onClose, onSaved }) {
   const { add, set } = useData();
   const toast = useToast();
-  const [v, setV] = useState({ nom: partner?.nom || '', type: partner?.type || P_TYPES[0], contact: partner?.contact || '', telephone: partner?.telephone || '', email: partner?.email || '', statut: partner?.statut || P_STATUS[0] });
+  const [v, setV] = useState({ nom: partner?.nom || '', type: partner?.type || P_TYPES[0], contact: partner?.contact || '', telephone: partner?.telephone || '', email: partner?.email || '', statut: partner?.statut || P_STATUS[0], description: partner?.description || '', site: partner?.site || '', publie: partner?.publie || 'Non' });
   const [file, setFile] = useState(null);
   const [preview, setPreview] = useState('');
   const [removed, setRemoved] = useState(false);
@@ -70,6 +70,12 @@ export function PartnerForm({ partner, photoV, onClose, onSaved }) {
           <Field label="Personne à contacter"><input className="input" value={v.contact} onChange={up('contact')} /></Field>
           <Field label="Téléphone"><input className="input" value={v.telephone} onChange={up('telephone')} /></Field>
           <Field label="Email" full><input className="input" type="email" value={v.email} onChange={up('email')} /></Field>
+          <div className="border-t border-slate-100 pt-3 sm:col-span-2 dark:border-night-700"><p className="label">Affichage sur le site web</p><p className="text-xs text-slate-400">Seuls le nom, le type, la présentation, le site et le logo sont publics, jamais le contact, le téléphone, l’e-mail ni les montants. Le partenaire doit aussi être « Actif ».</p></div>
+          <Field label="Présentation publique" full><textarea className="input min-h-20" rows={3} maxLength={1000} placeholder="En une ou deux phrases : qui est ce partenaire et comment il nous aide." value={v.description} onChange={up('description')} /></Field>
+          <Field label="Site web (https, facultatif)"><input className="input" placeholder="https://" value={v.site} onChange={up('site')} /></Field>
+          {me?.role === 'president'
+            ? <Field label="Publié sur le site"><select className="input" value={v.publie} onChange={up('publie')}><option>Non</option><option>Oui</option></select></Field>
+            : <p className="self-end pb-2 text-xs text-slate-400">{v.publie === 'Oui' ? 'Publié sur le site. Modifier la présentation ou le logo le retire jusqu’à validation du président.' : 'Seul le président publie un partenaire sur le site.'}</p>}
           <div className="flex justify-end gap-2 pt-1 sm:col-span-2"><button type="button" className="btn btn-ghost" onClick={onClose}>Annuler</button><button className="btn btn-primary" disabled={busy}>{partner ? 'Mettre à jour' : 'Enregistrer'}</button></div>
         </div>
       </form>
@@ -223,10 +229,10 @@ export function HistoryModal({ partnerId, solId, title, onClose }) {
 }
 
 // Fenêtres du module, regroupées pour la liste et la fiche : form = { type, ...props }
-export function PartnerModals({ form, setForm, partners, sols, photos, onChanged }) {
+export function PartnerModals({ form, setForm, partners, sols, photos, me, onChanged }) {
   if (!form) return null;
   const close = () => setForm(null);
-  if (form.type === 'partner') return <PartnerForm partner={form.partner} photoV={form.partner && photos[form.partner.id]} onClose={close} onSaved={onChanged} />;
+  if (form.type === 'partner') return <PartnerForm partner={form.partner} photoV={form.partner && photos[form.partner.id]} me={me} onClose={close} onSaved={onChanged} />;
   if (form.type === 'sol') return <SolicitationForm partners={partners} partnerId={form.partnerId} sol={form.sol} onClose={close} onSaved={onChanged} />;
   if (form.type === 'ctb') return <ContributionForm partners={partners} sols={sols} partnerId={form.partnerId} sol={form.sol} contribution={form.contribution} onClose={close} onSaved={onChanged} />;
   if (form.type === 'cancel') return <CancelContribution c={form.c} onClose={close} onDone={onChanged} />;

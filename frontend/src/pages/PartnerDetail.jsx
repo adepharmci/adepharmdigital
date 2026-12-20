@@ -127,7 +127,7 @@ export default function PartnerDetail({ pid, me, go }) {
         </section>
       )}
 
-      <PartnerModals form={form} setForm={setForm} partners={D.partenaires} sols={o?.solicitations || []} photos={o?.photos || {}} onChanged={reload} />
+      <PartnerModals form={form} setForm={setForm} partners={D.partenaires} sols={o?.solicitations || []} photos={o?.photos || {}} me={me} onChanged={reload} />
     </div>
   );
 }

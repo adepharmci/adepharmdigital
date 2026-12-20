@@ -9,7 +9,9 @@ PRES, PW = "pres", "MotDePasse2026ok"
 ROLES = ["lecteur", "contributeur", "tresorier", "secretaire", "president"]
 # Routes volontairement publiques (sans connexion). Toute autre route doit être protégée par @need(...).
 PUBLIQUES = {("/", "GET"), ("/api/login", "POST"), ("/api/logo", "GET"), ("/api/logout", "POST"), ("/api/public/projets", "GET"),
-             ("/health", "GET"), ("/manifest.webmanifest", "GET"), ("/projets", "GET"), ("/sw.js", "GET")}
+             ("/health", "GET"), ("/manifest.webmanifest", "GET"), ("/projets", "GET"), ("/sw.js", "GET"),
+             ("/api/password/forgot", "POST"), ("/api/password/reset", "POST"),
+             ("/api/public/activites", "GET"), ("/api/public/partenaires", "GET"), ("/api/public/partenaires/<pid>/logo", "GET")}  # mot de passe oublié : publics, réponses sans fuite, limités par adresse
 
 
 def concrete(rule):
