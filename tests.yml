@@ -1,0 +1,97 @@
+# Contrôles automatiques à chaque envoi sur GitHub, AVANT que Render ne redéploie.
+# Trois tâches indépendantes : si l'une est rouge, ne déployez pas (voir « Tests et intégration continue » dans le README).
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Tests et couverture (SQLite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt pypdf
+      # Lance toute la suite ; échoue si un test échoue, si la couverture d'app.py passe sous 87 %, ou si une route n'a plus aucun test.
+      - run: python tests/coverage_report.py --min 87 --min-routes 0
+
+  postgresql:
+    name: Tests contre PostgreSQL (comme en production)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: adepharm_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:test@localhost:5432/adepharm_test   # la base est VIDÉE à chaque test : son nom doit contenir « test »
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt pypdf
+      - run: python -m unittest discover -s tests
+
+  docker:
+    name: Image Docker (interface compilée + démarrage réel)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: "Construire l'image (compile aussi l'interface : une faute de syntaxe y est détectée)"
+        run: docker build -t adepharm:ci .
+      - name: Démarrer le conteneur (mode local, base temporaire)
+        run: >-
+          docker run -d --name adepharm -p 8000:8000
+          -e ADEPHARM_LOCAL=1 -e LOCAL_DB=/tmp/ci.db
+          -e SECRET_KEY=cle-de-ci-0123456789abcdef0123456789abcdef
+          -e ADMIN_USERNAME=admin -e ADMIN_PASSWORD=MotDePasse2026ok
+          adepharm:ci
+      - name: Vérifier le service (santé, interface, droits, rapports PDF et Excel)
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 40); do curl -fsS http://localhost:8000/health >/dev/null 2>&1 && break; sleep 1; done
+          test "$(curl -fsS http://localhost:8000/health)" = "ok"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/)" = "200"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/manifest.webmanifest)" = "200"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/api/me)" = "401"
+          test "$(curl -fsS http://localhost:8000/api/public/projets | tr -d '[:space:]')" = "[]"
+          curl -fsS -c /tmp/jar -H 'Content-Type: application/json' -d '{"username":"admin","password":"MotDePasse2026ok"}' http://localhost:8000/api/login >/dev/null
+          curl -fsS -b /tmp/jar -o /tmp/rapport.pdf "http://localhost:8000/api/reports/annuel?annee=2026&format=pdf"
+          head -c 5 /tmp/rapport.pdf | grep -q '%PDF-'
+          curl -fsS -b /tmp/jar -o /tmp/rapport.xlsx "http://localhost:8000/api/reports/annuel?annee=2026&format=xlsx"
+          head -c 2 /tmp/rapport.xlsx | grep -q 'PK'
+          # Commissions et « mot de passe oublié » : l'API répond, la création et le contrôle des droits fonctionnent
+          curl -fsS -b /tmp/jar http://localhost:8000/api/commissions | grep -q '"commissions"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/jar -X POST -H 'Content-Type: application/json' -d '{"name":"Commission de test","members":[]}' http://localhost:8000/api/commissions)" = "201"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"username":"personne"}' http://localhost:8000/api/password/forgot)" = "200"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/api/commissions)" = "401"
+      - name: Journal du conteneur (en cas d'échec)
+        if: failure()
+        run: docker logs adepharm

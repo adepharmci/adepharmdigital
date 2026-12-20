@@ -1,0 +1,29 @@
+# À lancer UNE FOIS à la main (onglet Actions > « Verrouiller les versions de l'interface » > Run workflow).
+# Crée frontend/package-lock.json et l'enregistre dans le dépôt : ensuite Docker/Render installent EXACTEMENT les mêmes versions
+# de bibliothèques que celles testées, et une mise à jour d'une bibliothèque ne peut plus casser un déploiement par surprise.
+name: Verrouiller les versions de l'interface
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verrou:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Générer package-lock.json
+        working-directory: frontend
+        run: npm install --package-lock-only --no-audit --no-fund
+      - name: Enregistrer dans le dépôt
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add frontend/package-lock.json
+          if git diff --cached --quiet; then echo "Déjà à jour."; else git commit -m "Verrouiller les versions de l'interface (package-lock.json)" && git push; fi

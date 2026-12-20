@@ -39,7 +39,15 @@ Cette procédure demande l'accès au tableau de bord **Render** : c'est ce qui p
 3. Se connecter avec le mot de passe seul. Si `REQUIRE_2FA=1`, l'écran d'activation s'affiche : reconfigurer la 2FA et **noter les nouveaux codes de secours**.
 4. **Supprimer immédiatement la variable `RESET_2FA_USER`** sur Render. Tant qu'elle reste, la 2FA de ce compte est effacée à chaque redémarrage.
 
-**Si le mot de passe du président est aussi perdu** : l'application ne peut pas le réinitialiser (seul le président le fait pour les autres comptes ; le compte de départ n'est créé que lorsque la base est vide). Il faut alors le remplacer directement dans la base :
+**Si le mot de passe du président est perdu** : les autres comptes se débloquent depuis la page *Utilisateurs* (code à usage unique), mais le président n'a personne au-dessus de lui. Même principe que ci-dessus, avec le compte Render comme preuve :
+1. Render > votre service > **Environment** > ajouter `RESET_PASSWORD_USER` = l'identifiant du président et `RESET_PASSWORD_NEW` = un nouveau mot de passe (8 caractères minimum, lettres et chiffres, sans l'identifiant dedans).
+2. Enregistrer : Render redémarre. Au démarrage, le mot de passe est remplacé, les sessions du compte sont fermées et l'événement est inscrit au journal d'audit.
+3. Se connecter avec ce mot de passe, puis le changer immédiatement depuis *Sauvegarde et accès*.
+4. **Supprimer immédiatement les deux variables.** Tant qu'elles restent, le mot de passe est remplacé à chaque redémarrage.
+
+Si la 2FA est aussi perdue, faire d'abord la procédure `RESET_2FA_USER` ci-dessus.
+
+*Dernier recours* (si Render ne peut pas être utilisé) : remplacer le hachage directement dans la base :
 1. Sur un ordinateur avec Python et Werkzeug, générer le hachage du nouveau mot de passe (8 caractères minimum, lettres et chiffres, sans l'identifiant dedans) :
    ```bash
    python -c "from werkzeug.security import generate_password_hash as g; print(g('NouveauMotDePasse2026'))"

@@ -44,9 +44,10 @@ FIELDS = {
                 "fonction": "t", "statut": "t", "attendu": "n", "paye": "n", "date_adhesion": "t", "exercice": "t"},
     "finances": {"date": "t", "type": "t", "categorie": "t", "montant": "n",
                  "libelle": "t", "mode": "t", "reference": "t", "projet": "t"},
-    "activites": {"nom": "t", "date": "t", "lieu": "t", "statut": "t", "presents": "n"},
+    "activites": {"nom": "t", "date": "t", "heure": "t", "lieu": "t", "statut": "t", "presents": "n",
+                  "categorie": "t", "audience": "t", "lien": "t", "description": "t", "publie": "t"},
     "partenaires": {"nom": "t", "type": "t", "contact": "t", "telephone": "t",
-                    "email": "t", "statut": "t", "apport": "n"},
+                    "email": "t", "statut": "t", "apport": "n", "description": "t", "site": "t", "publie": "t"},
     "courriers": {"objet": "t", "type": "t", "date": "t", "reference": "t",
                   "correspondant": "t", "statut": "t"},
     "reunions": {"titre": "t", "type": "t", "date": "t", "lieu": "t", "ordre": "t", "statut": "t"},
@@ -83,9 +84,14 @@ ENUMS = {
     ("transactions", "type"): (["Apport reçu", "Paiement versé"], False),
 }
 PUBLIC_FIELDS = ("nom", "description", "lieu", "echeance", "statut", "image")  # visibles sur le site public
+ACT_PUBLIC_FIELDS = ("nom", "categorie", "date", "heure", "lieu", "statut", "audience", "lien", "description")  # activités : champs visibles sur le site vitrine
+PART_PUBLIC_FIELDS = ("nom", "type", "statut", "description", "site")  # partenaires : jamais le contact, le téléphone, l'e-mail ni l'apport
+PUBLIC_BY_COL = {"projets": PUBLIC_FIELDS, "activites": ACT_PUBLIC_FIELDS, "partenaires": PART_PUBLIC_FIELDS}
+RETRAIT_PUBLIC = {"projets": "Projet retiré du site public (modifié, à revalider)", "activites": "Activité retirée du site public (modifiée, à revalider)",
+                  "partenaires": "Partenaire retiré du site public (modifié, à revalider)"}
 COMMON_PW = {"12345678", "123456789", "1234567890", "azerty123", "azertyuiop1", "qwerty123", "password1",
              "motdepasse1", "admin1234", "admin12345", "adepharm1", "adepharm123", "adepharm2026", "abcd1234"}
-MODULES = (set(FIELDS) - {"transactions"}) | {"general", "validations"}
+MODULES = (set(FIELDS) - {"transactions"}) | {"general", "validations", "commissions"}
 
 
 def min_role(col):
@@ -136,6 +142,20 @@ GOV_DDL = [
        recovery TEXT, secret_enc TEXT NOT NULL, notes_enc TEXT, created_by TEXT, created_at {BIG}, updated_by TEXT, updated_at {BIG})""",
     """CREATE TABLE IF NOT EXISTS delegations (id TEXT PRIMARY KEY, delegate TEXT NOT NULL, starts_at {BIG}, ends_at {BIG},
        reason TEXT, created_by TEXT, created_at {BIG}, revoked_at {BIG}, revoked_by TEXT)""",
+    """CREATE TABLE IF NOT EXISTS commissions (id TEXT PRIMARY KEY, name TEXT NOT NULL, mission TEXT, status TEXT NOT NULL,
+       created_by TEXT, created_at {BIG}, updated_at {BIG}, closed_at {BIG}, closed_by TEXT, mandate_id TEXT, budget {NUM})""",
+    """CREATE TABLE IF NOT EXISTS commission_members (commission_id TEXT NOT NULL, username TEXT NOT NULL, role TEXT NOT NULL,
+       added_at {BIG}, PRIMARY KEY (commission_id, username))""",
+    "CREATE INDEX IF NOT EXISTS cmm_user_idx ON commission_members (username)",
+    """CREATE TABLE IF NOT EXISTS commission_reports (id TEXT PRIMARY KEY, commission_id TEXT NOT NULL, title TEXT NOT NULL, activity_id TEXT,
+       period_start TEXT, period_end TEXT, summary TEXT, results TEXT, participants {NUM} DEFAULT 0, spent {NUM} DEFAULT 0,
+       difficulties TEXT, next_steps TEXT, status TEXT NOT NULL, created_by TEXT, created_at {BIG}, updated_at {BIG},
+       submitted_at {BIG}, reviewed_by TEXT, reviewed_at {BIG}, review_note TEXT)""",
+    "CREATE INDEX IF NOT EXISTS cmr_com_idx ON commission_reports (commission_id)",
+    """CREATE TABLE IF NOT EXISTS commission_requests (id TEXT PRIMARY KEY, commission_id TEXT NOT NULL, title TEXT NOT NULL, motif TEXT,
+       amount {NUM} NOT NULL, needed_date TEXT, activity_id TEXT, status TEXT NOT NULL, created_by TEXT, created_at {BIG}, updated_at {BIG},
+       submitted_at {BIG}, decided_by TEXT, decided_at {BIG}, decision_note TEXT, granted {NUM} DEFAULT 0, finance_id TEXT, validation_id TEXT)""",
+    "CREATE INDEX IF NOT EXISTS cmq_com_idx ON commission_requests (commission_id)",
 ]
 
 
@@ -146,6 +166,11 @@ class GovMixin:
         with self._tx() as c:
             for ddl in GOV_DDL:
                 c.execute(ddl.format(BIG=self.BIG, NUM=self.NUM))
+        try:  # base créée avant l'enveloppe budgétaire des commissions : on ajoute la colonne (sans effet si elle existe déjà)
+            with self._tx() as c:
+                c.execute("ALTER TABLE commissions ADD COLUMN budget " + self.NUM)
+        except Exception:
+            pass
 
     def _rows(self, sql, params=()):
         with self._tx() as c:
@@ -558,6 +583,131 @@ class GovMixin:
     def deleg_revoke(self, did, by, now):
         with self._tx() as c:
             return c.execute(self.Q("UPDATE delegations SET revoked_at=?, revoked_by=? WHERE id=? AND revoked_at IS NULL"), (now, by, did)).rowcount == 1
+
+    # --- commissions : le bureau complet organisé en commissions, avec bilans d'activité et requêtes de financement
+    _CR = ("commission_id", "title", "activity_id", "period_start", "period_end", "summary", "results", "participants", "spent",
+           "difficulties", "next_steps", "status", "created_by", "created_at", "updated_at", "submitted_at", "reviewed_by", "reviewed_at", "review_note")
+    _CQ = ("commission_id", "title", "motif", "amount", "needed_date", "activity_id", "status", "created_by", "created_at", "updated_at",
+           "submitted_at", "decided_by", "decided_at", "decision_note", "granted", "finance_id", "validation_id")
+
+    def bulk_create(self, col, items, by):
+        """Crée plusieurs lignes d'un coup : tout ou rien (import de membres)."""
+        with self._tx() as c:
+            self._apply_ops(c, [("create", col, rid, data) for rid, data in items], by)
+
+    def com_list(self):
+        return self._rows("SELECT * FROM commissions ORDER BY status, name")
+
+    def com_get(self, cid):
+        return self._one("SELECT * FROM commissions WHERE id=?", (cid,))
+
+    def com_members(self, cid=None):
+        return self._rows("SELECT * FROM commission_members" + (" WHERE commission_id=?" if cid else "") + " ORDER BY role DESC, username",
+                          (cid,) if cid else ())
+
+    def com_of_user(self, user):
+        return self._rows("""SELECT m.commission_id AS id, m.role AS role, c.name AS name FROM commission_members m
+                             JOIN commissions c ON c.id=m.commission_id WHERE m.username=? AND c.status='active' ORDER BY c.name""", (user,))
+
+    def com_name_taken(self, name, except_id=""):
+        return self._one("SELECT id FROM commissions WHERE LOWER(name)=LOWER(?) AND status='active' AND id<>?", (name, except_id)) is not None
+
+    def com_save(self, cid, name, mission, members, by, now, notes, mandate_id=None, budget=None):
+        """Crée ou modifie une commission et remplace sa liste de membres, avec les notifications : tout ou rien."""
+        with self._tx() as c:
+            q = self.Q
+            if c.execute(q("SELECT 1 FROM commissions WHERE id=?"), (cid,)).fetchone():
+                c.execute(q("UPDATE commissions SET name=?, mission=?, budget=?, updated_at=? WHERE id=?"), (name, mission, budget, now, cid))
+            else:
+                c.execute(q("INSERT INTO commissions (id,name,mission,status,created_by,created_at,updated_at,mandate_id,budget) VALUES (?,?,?,'active',?,?,?,?,?)"),
+                          (cid, name, mission, by, now, now, mandate_id, budget))
+            c.execute(q("DELETE FROM commission_members WHERE commission_id=?"), (cid,))
+            for u, r in members.items():
+                c.execute(q("INSERT INTO commission_members (commission_id,username,role,added_at) VALUES (?,?,?,?)"), (cid, u, r, now))
+            for users, kind, title, body in notes:
+                self._notify(c, users, kind, title, body, "commission", cid, now)
+
+    def com_set_status(self, cid, status, by, now, notes):
+        with self._tx() as c:
+            off = status != "active"
+            n = c.execute(self.Q("UPDATE commissions SET status=?, closed_at=?, closed_by=?, updated_at=? WHERE id=?"),
+                          (status, now if off else None, by if off else None, now, cid)).rowcount
+            for users, kind, title, body in notes:
+                self._notify(c, users, kind, title, body, "commission", cid, now)
+            return n == 1
+
+    def com_remove_user(self, user):
+        with self._tx() as c:
+            c.execute(self.Q("DELETE FROM commission_members WHERE username=?"), (user,))
+
+    def _cx_list(self, table, cid, statuses):
+        where, p = [], []
+        if cid:
+            where.append("commission_id=?"); p.append(cid)
+        if statuses:
+            where.append("status IN (%s)" % ",".join("?" * len(statuses))); p += list(statuses)
+        return self._rows(f"SELECT * FROM {table}" + (" WHERE " + " AND ".join(where) if where else "") +
+                          " ORDER BY COALESCE(submitted_at, created_at) DESC", tuple(p))
+
+    def _cx_save(self, table, cols, xid, d, cid, notes, now):
+        """Crée ou met à jour une ligne (par identifiant) et enregistre les notifications dans la même transaction."""
+        with self._tx() as c:
+            q = self.Q
+            ks = [k for k in cols if k in d]
+            if c.execute(q(f"SELECT 1 FROM {table} WHERE id=?"), (xid,)).fetchone():
+                if ks:
+                    c.execute(q(f"UPDATE {table} SET " + ",".join(f"{k}=?" for k in ks) + " WHERE id=?"), tuple(d[k] for k in ks) + (xid,))
+            else:
+                c.execute(q(f"INSERT INTO {table} (id," + ",".join(ks) + ") VALUES (?," + ",".join("?" * len(ks)) + ")"), (xid,) + tuple(d[k] for k in ks))
+            for users, kind, title, body in notes:
+                self._notify(c, users, kind, title, body, "commission", cid, now)
+
+    def _cx_move(self, table, cols, xid, from_statuses, fields, cid, notes, now):
+        """Changement d'état « seulement si l'élément est encore dans l'état attendu » : deux décisions simultanées ne peuvent pas passer."""
+        with self._tx() as c:
+            ks = [k for k in fields if k in cols]
+            n = c.execute(self.Q(f"UPDATE {table} SET " + ",".join(f"{k}=?" for k in ks) + " WHERE id=? AND status IN (%s)" % ",".join("?" * len(from_statuses))),
+                          tuple(fields[k] for k in ks) + (xid,) + tuple(from_statuses)).rowcount
+            if n != 1:
+                return False
+            for users, kind, title, body in notes:
+                self._notify(c, users, kind, title, body, "commission", cid, now)
+            return True
+
+    def cr_list(self, cid=None, statuses=None):
+        return self._cx_list("commission_reports", cid, statuses)
+
+    def cr_get(self, rid):
+        return self._one("SELECT * FROM commission_reports WHERE id=?", (rid,))
+
+    def cr_save(self, rid, d, cid, notes=(), now=0):
+        self._cx_save("commission_reports", self._CR, rid, d, cid, notes, now)
+
+    def cr_move(self, rid, from_statuses, fields, cid, notes, now):
+        return self._cx_move("commission_reports", self._CR, rid, from_statuses, fields, cid, notes, now)
+
+    def cr_delete(self, rid):
+        with self._tx() as c:
+            return c.execute(self.Q("DELETE FROM commission_reports WHERE id=? AND status='brouillon'"), (rid,)).rowcount == 1
+
+    def cq_list(self, cid=None, statuses=None):
+        return self._cx_list("commission_requests", cid, statuses)
+
+    def cq_get(self, qid):
+        return self._one("SELECT * FROM commission_requests WHERE id=?", (qid,))
+
+    def cq_by_validation(self, vid):
+        return self._one("SELECT * FROM commission_requests WHERE validation_id=?", (vid,))
+
+    def cq_save(self, qid, d, cid, notes=(), now=0):
+        self._cx_save("commission_requests", self._CQ, qid, d, cid, notes, now)
+
+    def cq_move(self, qid, from_statuses, fields, cid, notes, now):
+        return self._cx_move("commission_requests", self._CQ, qid, from_statuses, fields, cid, notes, now)
+
+    def cq_delete(self, qid):
+        with self._tx() as c:
+            return c.execute(self.Q("DELETE FROM commission_requests WHERE id=? AND status='brouillon'"), (qid,)).rowcount == 1
 
 
 class SqliteStore(GovMixin):
@@ -1058,6 +1208,8 @@ if os.environ.get("TRUST_PROXY", "0" if LOCAL else "1") == "1":  # Render place 
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=hops, x_proto=hops, x_host=hops)
 if not LOCAL and (not ADMIN_PW or len(ADMIN_PW) < 10 or ADMIN_PW in ("mot-de-passe-solide", "change-me")):
     logging.getLogger("adepharm").warning("ADMIN_PASSWORD absent ou faible : choisissez un mot de passe long et unique.")
+if not LOCAL and not os.environ.get("VAULT_KEY"):
+    logging.getLogger("adepharm").warning("VAULT_KEY absente : le coffre des accès dépend de SECRET_KEY. Définissez VAULT_KEY et conservez-la hors de GitHub (voir CLES_A_CONSERVER.md).")
 
 
 class ApiError(Exception):
@@ -1148,6 +1300,63 @@ def check_pw(p, username=""):
 
 def client_ip():
     return (request.remote_addr or "?")[:64]
+
+
+# ================================================================== mot de passe oublié (sans e-mail : le président remet un code à usage unique)
+PWRESET_TTL, PWRESET_TRIES, PWRESET_ASK_GAP, PWRESET_IP_MAX = 30 * 60, 5, 10 * 60, 10
+
+
+def pwreset_key(name):
+    return "pwreset:" + name
+
+
+def pwreset_hash(name, code):
+    return hmac.new(app.config["SECRET_KEY"].encode(), f"{name}:{code}".encode(), hashlib.sha256).hexdigest()
+
+
+def pwreset_norm(code):
+    return re.sub(r"[^A-Z0-9]", "", str(code or "").upper())
+
+
+def pwreset_allow():
+    """Au plus 10 demandes ou essais par heure et par adresse : pas de spam de notifications, pas de force brute sur les codes."""
+    ip, now = "pw:" + client_ip(), int(time.time())  # clé distincte : ne gêne pas la limite de connexion
+    n, _ = store.fail_stat(now - 3600, ip)
+    if n >= PWRESET_IP_MAX:
+        return False
+    store.fail_add(ip, "pwreset", now)
+    return True
+
+
+def pwreset_put(name, rec, by):
+    (store.update if store.get("config", pwreset_key(name)) is not None else store.add)("config", pwreset_key(name), rec, by)
+
+
+def pwreset_state(name):
+    rec, now = store.get("config", pwreset_key(name)), int(time.time())
+    if not rec:
+        return {"reset_requested": False, "reset_code_active": False, "reset_code_until": None}
+    active = bool(rec.get("hash")) and now <= int(rec.get("expires") or 0) and int(rec.get("tries") or 0) < PWRESET_TRIES
+    asked = int(rec.get("requested_at") or 0) > 0 and now - int(rec["requested_at"]) < 7 * 86400
+    return {"reset_requested": asked, "reset_code_active": active, "reset_code_until": int(rec["expires"]) if active else None}
+
+
+_rp_user, _rp_pw = os.environ.get("RESET_PASSWORD_USER", "").strip().lower(), os.environ.get("RESET_PASSWORD_NEW", "")
+if _rp_user:  # procédure d'urgence (voir RESTAURATION.md) : président qui a oublié son mot de passe. À RETIRER des variables juste après la reconnexion.
+    try:
+        if not store.user(_rp_user):
+            raise ValueError("compte introuvable")
+        check_pw(_rp_pw, _rp_user)
+        store.set_password(_rp_user, generate_password_hash(_rp_pw))
+        store.sessions_revoke(_rp_user)
+        store.delete("config", pwreset_key(_rp_user))
+        try:
+            store.audit_add(_rp_user, "Mot de passe réinitialisé (procédure d'urgence)", _rp_user, "variable RESET_PASSWORD_USER")
+        except Exception:
+            pass
+        logging.getLogger("adepharm").warning("RESET_PASSWORD_USER=%s : mot de passe réinitialisé. RETIREZ les variables RESET_PASSWORD_USER et RESET_PASSWORD_NEW.", _rp_user)
+    except Exception as _e:
+        logging.getLogger("adepharm").error("RESET_PASSWORD_USER=%s : réinitialisation impossible (%s).", _rp_user, getattr(_e, "msg", _e))
 
 
 # ================================================================== double authentification (TOTP, RFC 6238)
@@ -1627,6 +1836,7 @@ def user_payload(row):
             "decider": role == "president" or bool(dele), "delegation_until": max((d["ends_at"] for d in dele), default=None),
             "finance_write": can_write_finances(role),
             "twofa": twofa_enabled(row["username"]),
+            "commissions": store.com_of_user(row["username"]),
             "twofa_missing": REQUIRE_2FA and role in TWOFA_ROLES and not twofa_enabled(row["username"])}
 
 
@@ -1647,6 +1857,86 @@ def change_password():
     store.set_password(g.user["username"], generate_password_hash(d["new"]))
     store.sessions_revoke(g.user["username"], keep=g.sid)  # les autres appareils doivent se reconnecter
     audit("Mot de passe modifié", g.user["username"])
+    return jsonify(ok=True)
+
+
+# ---------------------------------------------------------------- mot de passe oublié : demande, code remis par le président, nouveau mot de passe
+@app.post("/api/password/forgot")
+def password_forgot():
+    """Public. Réponse identique que le compte existe ou non (aucune fuite d'identifiants). Le président est prévenu."""
+    d = body()
+    name, now = str(d.get("username", "")).strip().lower()[:64], int(time.time())
+    if not pwreset_allow():
+        raise ApiError("Trop de demandes. Réessayez dans une heure.", 429)
+    u = store.user(name) if USER_RE.match(name) else None
+    if u:
+        rec = store.get("config", pwreset_key(name)) or {}
+        if now - int(rec.get("requested_at") or 0) > PWRESET_ASK_GAP:  # une seule notification toutes les 10 minutes et par compte
+            rec["requested_at"] = now
+            pwreset_put(name, rec, name)
+            audit("Mot de passe oublié : demande de réinitialisation", name, by=name)
+            to = [p for p in store.users_by_role("president") if p != name]
+            if to:
+                store.notify(to, "mdp_oublie", "Mot de passe oublié",
+                             f"{display_of(u)} demande une réinitialisation. Ouvrez « Utilisateurs » pour lui remettre un code.", "user", name)
+    return jsonify(ok=True)
+
+
+@app.post("/api/password/reset")
+def password_reset():
+    """Public. Identifiant + code remis par le président (usage unique, 30 min, 5 essais) + nouveau mot de passe."""
+    d = body()
+    name, now = str(d.get("username", "")).strip().lower()[:64], int(time.time())
+    if not pwreset_allow():
+        raise ApiError("Trop de tentatives. Réessayez dans une heure.", 429)
+    bad = ApiError("Code invalide ou expiré. Demandez-en un nouveau au président.", 400)
+    rec = store.get("config", pwreset_key(name)) if USER_RE.match(name) else None
+    if not rec or not rec.get("hash") or now > int(rec.get("expires") or 0) or int(rec.get("tries") or 0) >= PWRESET_TRIES or not store.user(name):
+        raise bad
+    if not hmac.compare_digest(pwreset_hash(name, pwreset_norm(d.get("code"))), str(rec["hash"])):
+        rec["tries"] = int(rec.get("tries") or 0) + 1
+        if rec["tries"] >= PWRESET_TRIES:
+            store.delete("config", pwreset_key(name))
+            audit("Code de réinitialisation annulé (trop d'essais)", name, by=name)
+        else:
+            store.update("config", pwreset_key(name), rec, name)
+        raise bad
+    check_pw(d.get("password"), name)  # le code n'est consommé que si le nouveau mot de passe est valable
+    store.set_password(name, generate_password_hash(d["password"]))
+    store.delete("config", pwreset_key(name))
+    store.sessions_revoke(name)
+    store.fail_clear(client_ip(), name)
+    audit("Mot de passe réinitialisé avec un code", name, by=name)
+    to = [p for p in store.users_by_role("president") if p != name]
+    if to:
+        store.notify(to, "mdp_oublie", "Mot de passe réinitialisé", f"{display_of(store.user(name))} a choisi un nouveau mot de passe avec le code remis.", "user", name)
+    return jsonify(ok=True)
+
+
+@app.post("/api/users/<name>/reset-code")
+@need("president")
+def pwreset_issue(name):
+    """Le président génère un code à remettre à la personne (en main propre, par téléphone ou WhatsApp). Affiché une seule fois."""
+    if name == g.user["username"]:
+        raise ApiError("Pour votre propre compte, utilisez « Changer mon mot de passe ». Si vous l'avez oublié : voir RESTAURATION.md (procédure d'urgence).", 400)
+    if not store.user(name):
+        raise ApiError("Utilisateur introuvable", 404)
+    reauth(body())
+    code, now = "".join(secrets.choice(BACKUP_ALPHABET) for _ in range(8)), int(time.time())
+    old = store.get("config", pwreset_key(name)) or {}
+    pwreset_put(name, {"hash": pwreset_hash(name, code), "expires": now + PWRESET_TTL, "tries": 0, "requested_at": int(old.get("requested_at") or 0),
+                       "issued_by": g.user["username"], "issued_at": now}, g.user["username"])
+    audit("Code de réinitialisation émis", name, f"valable {PWRESET_TTL // 60} minutes")
+    return jsonify(code=code[:4] + "-" + code[4:], expires_at=now + PWRESET_TTL, minutes=PWRESET_TTL // 60)
+
+
+@app.delete("/api/users/<name>/reset-code")
+@need("president")
+def pwreset_cancel(name):
+    """Ignorer une demande ou annuler un code déjà remis."""
+    if store.get("config", pwreset_key(name)) is not None:
+        store.delete("config", pwreset_key(name))
+        audit("Demande de réinitialisation classée", name)
     return jsonify(ok=True)
 
 
@@ -1677,6 +1967,17 @@ def clean(col, d, strict=False):
         img = out["image"].strip()
         out["image"] = img if img.lower().startswith("https://") else ""  # https uniquement
         out["publie"] = "Oui" if out["publie"] == "Oui" else "Non"
+    if col == "activites":
+        out["publie"] = "Oui" if out["publie"] == "Oui" else "Non"
+        out["heure"], out["categorie"], out["audience"] = out["heure"].strip()[:20], out["categorie"].strip()[:40], out["audience"].strip()[:80]
+        lien = out["lien"].strip()
+        out["lien"] = lien if lien.lower().startswith("https://") and len(lien) <= 300 else ""  # https uniquement (jamais javascript:)
+        out["description"] = out["description"].strip()[:1500]
+    if col == "partenaires":
+        out["publie"] = "Oui" if out["publie"] == "Oui" else "Non"
+        site = out["site"].strip()
+        out["site"] = site if site.lower().startswith("https://") and len(site) <= 300 else ""
+        out["description"] = out["description"].strip()[:1000]
     if strict:
         for k, ty in FIELDS[col].items():
             if ty == "n" and not (0 <= out[k] <= 1e12):
@@ -1963,7 +2264,7 @@ def create(col):
     data, rid = clean(col, body(), strict=True), uuid.uuid4().hex[:12]
     if col == "transactions" and not data["partenaire"]:
         raise ApiError("Partenaire manquant")
-    if col == "projets" and g.user["role"] != "president":
+    if col in PUBLIC_BY_COL and g.user["role"] != "president":
         data["publie"] = "Non"  # seul l'administrateur publie
     if col == "finances":
         require_finance_writer()
@@ -2004,13 +2305,13 @@ def update(col, rid):
             raise ApiError("Ligne introuvable (supprimée par un autre utilisateur ?)", 404)
         check_finance_links(data, rid)
         finance_guard("update", data, old, rid)
-    if col == "projets" and g.user["role"] != "president":
+    if col in PUBLIC_BY_COL and g.user["role"] != "president":
         old = store.get(col, rid) or {}
         data["publie"] = old.get("publie", "Non")
-        if data["publie"] == "Oui" and any(data.get(k) != old.get(k) for k in PUBLIC_FIELDS):
-            # un projet publié, modifié par un non-administrateur, repasse hors ligne jusqu'à validation du président
+        if data["publie"] == "Oui" and any(data.get(k) != old.get(k) for k in PUBLIC_BY_COL[col]):
+            # un élément publié, modifié par un non-administrateur, repasse hors ligne jusqu'à validation du président
             data["publie"] = "Non"
-            audit("Projet retiré du site public (modifié, à revalider)", "projets", label(col, data))
+            audit(RETRAIT_PUBLIC[col], col, label(col, data))
     if not store.update(col, rid, data, g.user["username"]):
         raise ApiError("Ligne introuvable (supprimée par un autre utilisateur ?)", 404)
     audit("Modification", col, label(col, data))
@@ -2276,6 +2577,7 @@ def decide_validation(vid):
     if res != "ok":
         raise ApiError("Cette demande a déjà été traitée.", 409)
     audit("Demande approuvée" if decision == "approuver" else "Demande refusée", "trésorerie", f"{v['title']} · {fcfa(v['amount'])}" + (f" · {reason}" if reason else "") + (" · par délégation" if via else ""))
+    commission_after_validation(v)
     return jsonify(ok=True, status=status)
 
 
@@ -2760,6 +3062,13 @@ def not_future(d, label_):
         raise ApiError(f"{label_} ne peut pas être dans le futur.")
 
 
+def unpublish_partner_if_needed(pid, partner):
+    """Le logo est affiché sur le site : changé par quelqu'un d'autre que le président, il repasse hors ligne jusqu'à revalidation."""
+    if partner.get("publie") == "Oui" and g.user["role"] != "president":
+        store.update("partenaires", pid, {**partner, "publie": "Non"}, g.user["username"])
+        audit(RETRAIT_PUBLIC["partenaires"], "partenaires", partner.get("nom", ""))
+
+
 @app.get("/api/partners/<pid>/photo")
 @need("lecteur")
 def partner_photo(pid):
@@ -2790,6 +3099,7 @@ def set_partner_photo(pid):
     v = secrets.token_hex(4)
     store.photo_put(pid, mime, base64.b64encode(raw).decode(), v, g.user["username"], int(time.time()))
     audit("Photo de partenaire enregistrée", "partenaires", partner.get("nom", ""))
+    unpublish_partner_if_needed(pid, partner)
     return jsonify(ok=True, v=v)
 
 
@@ -2800,6 +3110,8 @@ def delete_partner_photo(pid):
     if not store.photo_delete(pid):
         raise ApiError("Aucune photo à supprimer", 404)
     audit("Photo de partenaire supprimée", "partenaires", (partner or {}).get("nom", ""))
+    if partner:
+        unpublish_partner_if_needed(pid, partner)
     return jsonify(ok=True)
 
 
@@ -3249,10 +3561,12 @@ def content_ok(ext, data):
 
 
 @app.post("/api/files")
-@need("contributeur")
+@need("lecteur")
 def upload():
     f, m = request.files.get("file"), request.form.get("module", "")
     ref = request.form.get("ref_id", "")[:64]
+    if m != "commissions" and RANK[g.user["role"]] < RANK["contributeur"]:  # les membres de commission joignent leurs pièces quel que soit leur rôle
+        raise ApiError("Droits insuffisants", 403)
     if m not in MODULES:
         raise ApiError("Module inconnu", 404)
     if not allowed(m, g.user["role"]) or (m == "finances" and not can_write_finances(g.user["role"])):
@@ -3280,6 +3594,11 @@ def upload():
             raise ApiError("Droits insuffisants", 403)
         if v["status"] != "brouillon":
             raise ApiError("Une demande soumise ne peut plus être modifiée.", 409)
+    elif m == "commissions":  # pièce d'un bilan ou d'une requête : membres de la commission, tant que l'élément est modifiable
+        if com_file_ref(ref) is None:
+            raise ApiError("Élément introuvable", 404)
+        if not com_file_edit(ref):
+            raise ApiError("Droits insuffisants, ou élément déjà envoyé : il ne peut plus recevoir de pièces.", 403)
     elif ref and m != "general" and store.get(m, ref) is None:
         raise ApiError("Élément introuvable", 404)
     meta = {"id": uuid.uuid4().hex[:16], "module": m, "ref_id": ref, "name": name, "size": len(data),
@@ -3299,8 +3618,14 @@ def list_files():
         v = store.val_get(ref or "")
         if not v or not val_access(v):
             raise ApiError("Demande introuvable", 404)
+    if mod == "commissions" and not com_file_view(ref or ""):
+        raise ApiError("Élément introuvable", 404)
     for r in store.files(mod, ref):
-        if (r["module"] == "validations" and mod == "validations") or allowed(r["module"], g.user["role"]):
+        if r["module"] == "commissions":
+            ok = com_file_view(r["ref_id"])
+        else:
+            ok = (r["module"] == "validations" and mod == "validations") or allowed(r["module"], g.user["role"])
+        if ok:
             r["uploaded_at"] = str(r["uploaded_at"])[:16]
             out.append(r)
     return jsonify(out)
@@ -3313,6 +3638,8 @@ def download(fid):
     if f and f["module"] == "validations":
         v = store.val_get(f["ref_id"])
         ok = bool(v and val_access(v))
+    elif f and f["module"] == "commissions":
+        ok = com_file_view(f["ref_id"])
     else:
         ok = bool(f and allowed(f["module"], g.user["role"]))
     if not f or f["removed"] or not ok:
@@ -3336,6 +3663,9 @@ def remove_file(fid):
         v = store.val_get(f["ref_id"])
         if g.user["role"] != "tresorier" or not v or v["requested_by"] != g.user["username"] or v["status"] != "brouillon":
             raise ApiError("Droits insuffisants", 403)
+    elif f["module"] == "commissions":
+        if g.user["role"] != "president" and not com_file_edit(f["ref_id"], f["uploaded_by"]):
+            raise ApiError("Droits insuffisants", 403)
     elif g.user["role"] != "president":
         raise ApiError("Droits insuffisants", 403)
     store.file_remove(fid, g.user["username"])  # suppression « douce » : le fichier reste en base
@@ -3346,7 +3676,7 @@ def remove_file(fid):
 @app.get("/api/users")
 @need("president")
 def list_users():
-    return jsonify(users=[{**u, "twofa": twofa_enabled(u["username"])} for u in store.users()])
+    return jsonify(users=[{**u, "twofa": twofa_enabled(u["username"]), **pwreset_state(u["username"])} for u in store.users()])
 
 
 @app.post("/api/users")
@@ -3384,6 +3714,7 @@ def edit_user(name):
         if not store.set_password(name, generate_password_hash(d["password"])):
             raise ApiError("Utilisateur introuvable", 404)
         store.sessions_revoke(name)  # déconnecte le compte partout
+        store.delete("config", pwreset_key(name))  # une demande « mot de passe oublié » est réglée
         audit("Mot de passe réinitialisé", name)
     return jsonify(ok=True)
 
@@ -3401,9 +3732,804 @@ def delete_user(name):
     store.del_user(name)
     store.delete("config", twofa_key(name))
     store.delete("config", "push:" + name)
+    store.delete("config", pwreset_key(name))
+    store.com_remove_user(name)
     store.sessions_revoke(name)
     audit("Compte supprimé", name)
     return jsonify(ok=True)
+
+
+# ================================================================== commissions : bureau complet, bilans d'activité, requêtes à la trésorerie
+CM_ROLES = ("responsable", "membre")
+RQ_OPEN = ("en_attente", "a_preciser", "en_validation")
+RQ_EDIT = ("brouillon", "a_preciser")
+
+
+def txt(v, n, min_=0, what=""):
+    s = str(v if v is not None else "").replace("\r", "").strip()[:n]
+    if what and len(s) < min_:
+        raise ApiError(f"{what} : {min_} caractères minimum.")
+    return s
+
+
+def money(v, what, positive=False):
+    try:
+        x = float(v or 0)
+        if x != x or x in (float("inf"), float("-inf")):
+            raise ValueError
+        x = int(round(x))
+    except (TypeError, ValueError, OverflowError):
+        raise ApiError(f"{what} : un nombre est attendu.")
+    if x < 0 or x > 10 ** 12:
+        raise ApiError(f"{what} : montant invalide.")
+    if positive and x <= 0:
+        raise ApiError(f"{what} : le montant doit être supérieur à zéro.")
+    return x
+
+
+def opt_date(v, what):
+    s = str(v or "").strip()
+    return parse_date(s, what).isoformat() if s else ""
+
+
+def dbint(x):
+    try:
+        return int(round(float(x or 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def com_role_of(cid):
+    me_ = g.user["username"]
+    return next((m["role"] for m in store.com_members(cid) if m["username"] == me_), None)
+
+
+def com_staff():
+    return g.user["role"] in ("president", "tresorier")
+
+
+def com_load(cid):
+    c = store.com_get(str(cid)[:32])
+    if not c:
+        raise ApiError("Commission introuvable", 404)
+    members, mine = store.com_members(c["id"]), None
+    mine = next((m["role"] for m in members if m["username"] == g.user["username"]), None)
+    if not (mine or com_staff()):
+        raise ApiError("Commission introuvable", 404)
+    return c, members, mine
+
+
+def cr_load(rid):
+    r = store.cr_get(str(rid)[:32])
+    c = store.com_get(r["commission_id"]) if r else None
+    if not c:
+        raise ApiError("Bilan introuvable", 404)
+    mine = com_role_of(c["id"])
+    if not (mine or (com_staff() and r["status"] != "brouillon")):
+        raise ApiError("Bilan introuvable", 404)
+    return r, c, mine
+
+
+def cq_load(qid):
+    q = store.cq_get(str(qid)[:32])
+    c = store.com_get(q["commission_id"]) if q else None
+    if not c:
+        raise ApiError("Requête introuvable", 404)
+    mine = com_role_of(c["id"])
+    if not (mine or (com_staff() and q["status"] != "brouillon")):
+        raise ApiError("Requête introuvable", 404)
+    return cq_sync(q), c, mine
+
+
+def com_responsables(c, q=None):
+    r = [m["username"] for m in store.com_members(c["id"]) if m["role"] == "responsable"]
+    if q and q["created_by"] not in r:
+        r.append(q["created_by"])
+    return [u for u in r if store.user(u)]
+
+
+def treasury_users():
+    return store.users_by_role("tresorier") or store.users_by_role("president")
+
+
+def com_budget(c, requests):
+    """Enveloppe budgétaire : ce qui est déjà accordé (ou en validation chez le président) vient en déduction. Sans budget : pas de plafond."""
+    b = dbint(c.get("budget"))
+    used = sum(dbint(q["granted"]) for q in requests if q["status"] in ("accordee", "en_validation"))
+    return {"budget": b, "committed": used, "remaining": max(0, b - used) if b else None}
+
+
+def com_out(c, members, names, mine=None, extra=None):
+    return {"id": c["id"], "name": c["name"], "mission": c["mission"] or "", "status": c["status"], "created_at": c["created_at"], "closed_at": c["closed_at"],
+            "members": [{"username": m["username"], "name": names.get(m["username"], m["username"]), "role": m["role"]} for m in members],
+            "my_role": mine, **(extra or {})}
+
+
+def cr_out(r, names):
+    return {"id": r["id"], "commission_id": r["commission_id"], "title": r["title"], "activity_id": r["activity_id"] or "",
+            "period_start": r["period_start"] or "", "period_end": r["period_end"] or "", "summary": r["summary"] or "", "results": r["results"] or "",
+            "participants": dbint(r["participants"]), "spent": dbint(r["spent"]), "difficulties": r["difficulties"] or "", "next_steps": r["next_steps"] or "",
+            "status": r["status"], "created_by": r["created_by"], "author": names.get(r["created_by"], r["created_by"]), "created_at": r["created_at"],
+            "submitted_at": r["submitted_at"], "reviewed_by": names.get(r["reviewed_by"], r["reviewed_by"] or ""), "reviewed_at": r["reviewed_at"],
+            "review_note": r["review_note"] or ""}
+
+
+def cq_out(q, names):
+    return {"id": q["id"], "commission_id": q["commission_id"], "title": q["title"], "motif": q["motif"] or "", "amount": dbint(q["amount"]),
+            "needed_date": q["needed_date"] or "", "activity_id": q["activity_id"] or "", "status": q["status"], "created_by": q["created_by"],
+            "author": names.get(q["created_by"], q["created_by"]), "created_at": q["created_at"], "submitted_at": q["submitted_at"],
+            "decided_by": names.get(q["decided_by"], q["decided_by"] or ""), "decided_at": q["decided_at"], "decision_note": q["decision_note"] or "",
+            "granted": dbint(q["granted"]), "finance_id": q["finance_id"] or "", "validation_id": q["validation_id"] or ""}
+
+
+def cq_sync(q):
+    """Une requête « en validation » suit la décision du président (approuvée, refusée) ou revient chez le trésorier si le brouillon a disparu."""
+    if q["status"] != "en_validation":
+        return q
+    v, now = store.val_get(q["validation_id"] or ""), int(time.time())
+    if not v or v["status"] == "annulee":
+        f = {"status": "en_attente", "validation_id": None, "updated_at": now}
+    elif v["status"] == "approuvee":
+        f = {"status": "accordee", "finance_id": v.get("target_id") or "", "decided_by": v["decided_by"], "decided_at": v["decided_at"], "updated_at": now}
+    elif v["status"] == "refusee":
+        f = {"status": "refusee", "decision_note": v.get("reason") or "Refusée par le président.", "decided_by": v["decided_by"], "decided_at": v["decided_at"], "updated_at": now}
+    else:
+        return q
+    if store.cq_move(q["id"], ("en_validation",), f, q["commission_id"], [], now):
+        return {**q, **f}
+    return store.cq_get(q["id"]) or q
+
+
+def commission_after_validation(v):
+    """Après la décision du président sur un financement de commission : la requête est mise à jour et les responsables sont informés."""
+    try:
+        q = store.cq_by_validation(v["id"])
+        if not q:
+            return
+        q = cq_sync(q)
+        c = store.com_get(q["commission_id"])
+        ok = q["status"] == "accordee"
+        store.notify(com_responsables(c, q), "commission_requete", "Financement validé par le président" if ok else "Financement refusé par le président",
+                     f"{c['name']} — {q['title']} · {fcfa(q['granted'] or q['amount'])}" + ("" if ok else f" · {q['decision_note']}"), "commission", c["id"])
+    except Exception:
+        app.logger.exception("commission : suivi de la décision impossible")
+
+
+def parse_members(raw):
+    if raw is None:
+        return {}
+    if not isinstance(raw, list) or len(raw) > 60:
+        raise ApiError("Liste de membres invalide.")
+    out = {}
+    for it in raw:
+        if not isinstance(it, dict):
+            raise ApiError("Liste de membres invalide.")
+        u, r = str(it.get("username", "")).strip().lower(), it.get("role") or "membre"
+        if r not in CM_ROLES:
+            raise ApiError("Fonction invalide dans la commission (responsable ou membre).")
+        if not USER_RE.match(u) or not store.user(u):
+            raise ApiError(f"Compte introuvable : {u[:32]}", 404)
+        out[u] = r
+    return out
+
+
+def com_notes(name, old, new, first_title="Commission"):
+    notes = []
+    for u, r in new.items():
+        if old.get(u) != r:
+            notes.append(([u], "commission", first_title, f"Vous êtes désigné(e) {'responsable' if r == 'responsable' else 'membre'} de la commission « {name} »."))
+    for u in old:
+        if u not in new:
+            notes.append(([u], "commission", "Commission", f"Vous ne faites plus partie de la commission « {name} »."))
+    return notes
+
+
+@app.get("/api/commissions")
+@need("lecteur")
+def list_commissions():
+    names, role = names_map(), g.user["role"]
+    by = {}
+    for m in store.com_members():
+        by.setdefault(m["commission_id"], []).append(m)
+    reqs = [cq_sync(q) for q in store.cq_list()]
+    reps = store.cr_list()
+    out, seen = [], {}
+    for c in store.com_list():
+        ms = by.get(c["id"], [])
+        mine = next((m["role"] for m in ms if m["username"] == g.user["username"]), None)
+        if not (mine or com_staff()):
+            continue
+        seen[c["id"]] = c["name"]
+        rq, rp = [q for q in reqs if q["commission_id"] == c["id"]], [r for r in reps if r["commission_id"] == c["id"]]
+        vis = (lambda x: True) if mine else (lambda x: x["status"] != "brouillon")
+        out.append(com_out(c, ms, names, mine, {
+            "n_reports": len([r for r in rp if vis(r)]), "n_requests": len([q for q in rq if vis(q)]),
+            "open_requests": len([q for q in rq if q["status"] in RQ_OPEN]),
+            "granted_total": sum(dbint(q["granted"]) for q in rq if q["status"] == "accordee"), **com_budget(c, rq)}))
+    inbox = {"requests": [], "reports": []}
+    if can_write_finances(role):
+        inbox["requests"] = [{**cq_out(q, names), "commission": seen.get(q["commission_id"], "")} for q in reqs if q["status"] == "en_attente" and q["commission_id"] in seen]
+    if role == "president":
+        inbox["reports"] = [{**cr_out(r, names), "commission": seen.get(r["commission_id"], "")} for r in reps if r["status"] == "soumis" and r["commission_id"] in seen]
+    return jsonify(commissions=out, inbox=inbox, can_manage=role == "president", treasury=can_write_finances(role))
+
+
+@app.get("/api/commissions/<cid>")
+@need("lecteur")
+def get_commission(cid):
+    c, members, mine = com_load(cid)
+    names = names_map()
+    vis = (lambda x: True) if mine else (lambda x: x["status"] != "brouillon")
+    role = g.user["role"]
+    allq = [cq_sync(q) for q in store.cq_list(c["id"])]
+    return jsonify(commission=com_out(c, members, names, mine, com_budget(c, allq)),
+                   reports=[cr_out(r, names) for r in store.cr_list(c["id"]) if vis(r)],
+                   requests=[cq_out(q, names) for q in allq if vis(q)],
+                   perms={"manage": role == "president", "write": bool(mine) and c["status"] == "active",
+                          "responsable": mine == "responsable" and c["status"] == "active", "review": role == "president",
+                          "treasury": can_write_finances(role)})
+
+
+@app.post("/api/commissions")
+@need("president")
+def create_commission():
+    d = body()
+    name, mission, members = txt(d.get("name"), 80, 3, "Nom de la commission"), txt(d.get("mission"), 1000), parse_members(d.get("members"))
+    budget = money(d.get("budget"), "Budget") or None
+    if store.com_name_taken(name):
+        raise ApiError("Une commission active porte déjà ce nom.", 409)
+    cid, now, m = uuid.uuid4().hex[:12], int(time.time()), store.mandate_active()
+    store.com_save(cid, name, mission, members, g.user["username"], now, com_notes(name, {}, members, "Nouvelle commission"), m["id"] if m else None, budget)
+    audit("Commission créée", name, f"{len(members)} membre(s)")
+    return jsonify(id=cid), 201
+
+
+@app.put("/api/commissions/<cid>")
+@need("president")
+def edit_commission(cid):
+    c = store.com_get(str(cid)[:32])
+    if not c:
+        raise ApiError("Commission introuvable", 404)
+    if c["status"] != "active":
+        raise ApiError("Cette commission est dissoute : rouvrez-la pour la modifier.", 409)
+    d = body()
+    name, mission = txt(d.get("name", c["name"]), 80, 3, "Nom de la commission"), txt(d.get("mission", c["mission"]), 1000)
+    old = {m["username"]: m["role"] for m in store.com_members(c["id"])}
+    members = parse_members(d["members"]) if "members" in d else old
+    budget = (money(d["budget"], "Budget") or None) if "budget" in d else (c.get("budget") or None)
+    if store.com_name_taken(name, c["id"]):
+        raise ApiError("Une commission active porte déjà ce nom.", 409)
+    store.com_save(c["id"], name, mission, members, g.user["username"], int(time.time()), com_notes(name, old, members), None, budget)
+    audit("Commission modifiée", name, f"{len(members)} membre(s)" + (f" · budget {fcfa(budget)}" if budget else ""))
+    return jsonify(ok=True)
+
+
+@app.post("/api/commissions/<cid>/status")
+@need("president")
+def set_commission_status(cid):
+    """Dissoudre (fin de mission) ou rouvrir une commission. Rien n'est supprimé : bilans et requêtes restent consultables."""
+    c = store.com_get(str(cid)[:32])
+    if not c:
+        raise ApiError("Commission introuvable", 404)
+    status = body().get("status")
+    if status not in ("active", "dissoute"):
+        raise ApiError("État invalide.")
+    if status == c["status"]:
+        return jsonify(ok=True)
+    if status == "dissoute" and any(q["status"] in RQ_OPEN for q in store.cq_list(c["id"])):
+        raise ApiError("Des requêtes de financement sont encore en cours : attendez leur décision ou faites-les retirer.", 409)
+    if status == "active" and store.com_name_taken(c["name"], c["id"]):
+        raise ApiError("Une commission active porte déjà ce nom.", 409)
+    users = [m["username"] for m in store.com_members(c["id"])]
+    store.com_set_status(c["id"], status, g.user["username"], int(time.time()),
+                         [(users, "commission", "Commission dissoute" if status == "dissoute" else "Commission rouverte", f"« {c['name']} »")] if users else [])
+    audit("Commission dissoute" if status == "dissoute" else "Commission rouverte", c["name"])
+    return jsonify(ok=True)
+
+
+# ---------------------------------------------------------------- bilans d'activité
+def report_fields(d):
+    out = {"title": txt(d.get("title"), 120, 3, "Titre"), "summary": txt(d.get("summary"), 4000), "results": txt(d.get("results"), 4000),
+           "difficulties": txt(d.get("difficulties"), 3000), "next_steps": txt(d.get("next_steps"), 3000),
+           "participants": money(d.get("participants"), "Participants"), "spent": money(d.get("spent"), "Dépenses engagées"),
+           "period_start": opt_date(d.get("period_start"), "Début de période"), "period_end": opt_date(d.get("period_end"), "Fin de période"),
+           "activity_id": ""}
+    if out["period_start"] and out["period_end"] and out["period_start"] > out["period_end"]:
+        raise ApiError("La fin de période est avant son début.")
+    aid = str(d.get("activity_id") or "").strip()[:40]
+    if aid:
+        if store.get("activites", aid) is None:
+            raise ApiError("Activité introuvable.", 404)
+        out["activity_id"] = aid
+    return out
+
+
+def com_writer(c, mine):
+    if not mine:
+        raise ApiError("Seuls les membres de la commission peuvent faire cela.", 403)
+    if c["status"] != "active":
+        raise ApiError("Cette commission est dissoute.", 409)
+
+
+@app.post("/api/commissions/<cid>/reports")
+@need("lecteur")
+def create_commission_report(cid):
+    c, _, mine = com_load(cid)
+    com_writer(c, mine)
+    f, rid, now = report_fields(body()), uuid.uuid4().hex[:12], int(time.time())
+    store.cr_save(rid, {**f, "commission_id": c["id"], "status": "brouillon", "created_by": g.user["username"], "created_at": now, "updated_at": now}, c["id"], (), now)
+    audit("Bilan d'activité créé (brouillon)", c["name"], f["title"])
+    return jsonify(id=rid), 201
+
+
+def report_author(r, mine):
+    if r["created_by"] != g.user["username"] and mine != "responsable":
+        raise ApiError("Seuls l'auteur du bilan et le responsable de la commission peuvent faire cela.", 403)
+
+
+@app.put("/api/commission-reports/<rid>")
+@need("lecteur")
+def edit_commission_report(rid):
+    r, c, mine = cr_load(rid)
+    com_writer(c, mine)
+    report_author(r, mine)
+    if r["status"] not in ("brouillon", "a_corriger"):
+        raise ApiError("Un bilan envoyé ne se modifie plus.", 409)
+    f, now = report_fields(body()), int(time.time())
+    if not store.cr_move(r["id"], ("brouillon", "a_corriger"), {**f, "updated_at": now}, c["id"], [], now):
+        raise ApiError("Un bilan envoyé ne se modifie plus.", 409)
+    return jsonify(ok=True)
+
+
+@app.post("/api/commission-reports/<rid>/submit")
+@need("lecteur")
+def submit_commission_report(rid):
+    r, c, mine = cr_load(rid)
+    com_writer(c, mine)
+    report_author(r, mine)
+    if len(r["summary"] or "") < 10 or len(r["results"] or "") < 10:
+        raise ApiError("Renseignez au moins le résumé et les résultats (10 caractères minimum chacun) avant d'envoyer le bilan.")
+    now = int(time.time())
+    if not store.cr_move(r["id"], ("brouillon", "a_corriger"), {"status": "soumis", "submitted_at": now, "updated_at": now}, c["id"],
+                         [(store.users_by_role("president"), "commission_bilan", "Nouveau bilan d'activité", f"{c['name']} — {r['title']}")], now):
+        raise ApiError("Ce bilan a déjà été envoyé.", 409)
+    audit("Bilan d'activité envoyé", c["name"], r["title"])
+    return jsonify(ok=True)
+
+
+@app.delete("/api/commission-reports/<rid>")
+@need("lecteur")
+def delete_commission_report(rid):
+    r, c, mine = cr_load(rid)
+    com_writer(c, mine)
+    report_author(r, mine)
+    if not store.cr_delete(r["id"]):
+        raise ApiError("Seul un brouillon peut être supprimé.", 409)
+    audit("Bilan d'activité supprimé (brouillon)", c["name"], r["title"])
+    return jsonify(ok=True)
+
+
+@app.post("/api/commission-reports/<rid>/review")
+@need("president")
+def review_commission_report(rid):
+    r = store.cr_get(str(rid)[:32])
+    c = store.com_get(r["commission_id"]) if r else None
+    if not c:
+        raise ApiError("Bilan introuvable", 404)
+    note, now = txt(body().get("note"), 500), int(time.time())
+    users = [m["username"] for m in store.com_members(c["id"])]
+    if not store.cr_move(r["id"], ("soumis",), {"status": "pris_en_compte", "reviewed_by": g.user["username"], "reviewed_at": now, "review_note": note, "updated_at": now},
+                         c["id"], [(users, "commission_bilan", "Bilan pris en compte", f"{c['name']} — {r['title']}" + (f" · {note}" if note else ""))] if users else [], now):
+        raise ApiError("Ce bilan n'est pas en attente de lecture.", 409)
+    audit("Bilan d'activité pris en compte", c["name"], r["title"])
+    return jsonify(ok=True)
+
+
+@app.get("/api/commission-reports/<rid>/pdf")
+@need("lecteur")
+def commission_report_pdf(rid):
+    """Bilan d'activité en PDF : mêmes règles de lecture que le bilan lui-même (membres, ou président et trésorier une fois envoyé)."""
+    r, c, _ = cr_load(rid)
+    lib, names = reports_lib(), names_map()
+    out = cr_out(r, names)
+    out["submitted_txt"] = datetime.fromtimestamp(r["submitted_at"], timezone.utc).strftime("%d/%m/%Y") if r["submitted_at"] else ""
+    out["reviewed_txt"] = datetime.fromtimestamp(r["reviewed_at"], timezone.utc).strftime("%d/%m/%Y") if r["reviewed_at"] else ""
+    act = store.get("activites", out["activity_id"]) if out["activity_id"] else None
+    resp = [names.get(u, u) for u in com_responsables(c)]
+    doc = lib.bilan(c["name"], out, (act or {}).get("nom", ""), resp, report_meta())
+    return send_report(lib, doc, "pdf", "Bilan d'activité", f"{c['name']} — {r['title']}")
+
+
+@app.post("/api/commission-reports/<rid>/correction")
+@need("president")
+def correct_commission_report(rid):
+    """Le président renvoie un bilan à la commission avec un message : elle le corrige puis le renvoie."""
+    r = store.cr_get(str(rid)[:32])
+    c = store.com_get(r["commission_id"]) if r else None
+    if not c:
+        raise ApiError("Bilan introuvable", 404)
+    note, now = txt(body().get("note"), 500, 5, "Message"), int(time.time())
+    users = [m["username"] for m in store.com_members(c["id"])]
+    if not store.cr_move(r["id"], ("soumis",), {"status": "a_corriger", "reviewed_by": g.user["username"], "reviewed_at": now, "review_note": note, "updated_at": now},
+                         c["id"], [(users, "commission_bilan", "Correction demandée sur un bilan", f"{c['name']} — {r['title']} : {note}")] if users else [], now):
+        raise ApiError("Ce bilan n'est pas en attente de lecture.", 409)
+    audit("Bilan d'activité renvoyé pour correction", c["name"], f"{r['title']} · {note}")
+    return jsonify(ok=True)
+
+
+# ---------------------------------------------------------------- requêtes de financement à la trésorerie
+def request_fields(d):
+    out = {"title": txt(d.get("title"), 120, 3, "Objet"), "motif": txt(d.get("motif"), 2000, 10, "Justification"),
+           "amount": money(d.get("amount"), "Montant demandé", positive=True), "needed_date": opt_date(d.get("needed_date"), "Date souhaitée"), "activity_id": ""}
+    aid = str(d.get("activity_id") or "").strip()[:40]
+    if aid:
+        if store.get("activites", aid) is None:
+            raise ApiError("Activité introuvable.", 404)
+        out["activity_id"] = aid
+    return out
+
+
+def com_responsable(c, mine):
+    com_writer(c, mine)
+    if mine != "responsable":
+        raise ApiError("Seul le responsable de la commission adresse les requêtes à la trésorerie.", 403)
+
+
+@app.post("/api/commissions/<cid>/requests")
+@need("lecteur")
+def create_commission_request(cid):
+    c, _, mine = com_load(cid)
+    com_responsable(c, mine)
+    f, qid, now = request_fields(body()), uuid.uuid4().hex[:12], int(time.time())
+    store.cq_save(qid, {**f, "commission_id": c["id"], "status": "brouillon", "created_by": g.user["username"], "created_at": now, "updated_at": now, "granted": 0}, c["id"], (), now)
+    audit("Requête de financement créée (brouillon)", c["name"], f"{f['title']} · {fcfa(f['amount'])}")
+    return jsonify(id=qid), 201
+
+
+@app.put("/api/commission-requests/<qid>")
+@need("lecteur")
+def edit_commission_request(qid):
+    q, c, mine = cq_load(qid)
+    com_responsable(c, mine)
+    f, now = request_fields(body()), int(time.time())
+    if not store.cq_move(q["id"], RQ_EDIT, {**f, "updated_at": now}, c["id"], [], now):
+        raise ApiError("Cette requête ne peut plus être modifiée (déjà envoyée ou traitée).", 409)
+    return jsonify(ok=True)
+
+
+@app.post("/api/commission-requests/<qid>/submit")
+@need("lecteur")
+def submit_commission_request(qid):
+    q, c, mine = cq_load(qid)
+    com_responsable(c, mine)
+    now = int(time.time())
+    if not store.cq_move(q["id"], RQ_EDIT, {"status": "en_attente", "submitted_at": now, "updated_at": now}, c["id"],
+                         [(treasury_users(), "commission_requete", "Nouvelle requête de financement", f"{c['name']} — {q['title']} · {fcfa(q['amount'])}")], now):
+        raise ApiError("Cette requête a déjà été envoyée.", 409)
+    audit("Requête de financement envoyée à la trésorerie", c["name"], f"{q['title']} · {fcfa(q['amount'])}")
+    return jsonify(ok=True)
+
+
+@app.post("/api/commission-requests/<qid>/withdraw")
+@need("lecteur")
+def withdraw_commission_request(qid):
+    """Retirer une requête (brouillon, en attente ou à préciser). Une requête en validation chez le président ne se retire plus."""
+    q, c, mine = cq_load(qid)
+    com_responsable(c, mine)
+    now = int(time.time())
+    if not store.cq_move(q["id"], ("brouillon", "en_attente", "a_preciser"), {"status": "annulee", "updated_at": now}, c["id"],
+                         [(treasury_users(), "commission_requete", "Requête retirée", f"{c['name']} — {q['title']}")] if q["status"] == "en_attente" else [], now):
+        raise ApiError("Cette requête ne peut plus être retirée (décision prise ou validation en cours).", 409)
+    audit("Requête de financement retirée", c["name"], q["title"])
+    return jsonify(ok=True)
+
+
+@app.delete("/api/commission-requests/<qid>")
+@need("lecteur")
+def delete_commission_request(qid):
+    q, c, mine = cq_load(qid)
+    com_responsable(c, mine)
+    if not store.cq_delete(q["id"]):
+        raise ApiError("Seul un brouillon peut être supprimé ; sinon retirez la requête.", 409)
+    return jsonify(ok=True)
+
+
+@app.get("/api/commission-requests/<qid>/pdf")
+@need("lecteur")
+def commission_request_pdf(qid):
+    """Fiche de la requête (objet, montant, justification, décision de la trésorerie) à signer et à classer."""
+    q, c, _ = cq_load(qid)
+    lib, names = reports_lib(), names_map()
+    out = cq_out(q, names)
+    out["submitted_txt"] = datetime.fromtimestamp(q["submitted_at"], timezone.utc).strftime("%d/%m/%Y") if q["submitted_at"] else ""
+    out["decided_txt"] = datetime.fromtimestamp(q["decided_at"], timezone.utc).strftime("%d/%m/%Y") if q["decided_at"] else ""
+    act = store.get("activites", out["activity_id"]) if out["activity_id"] else None
+    doc = lib.requete(c["name"], out, (act or {}).get("nom", ""), [names.get(u, u) for u in com_responsables(c)], report_meta())
+    return send_report(lib, doc, "pdf", "Requête de financement", f"{c['name']} — {q['title']}")
+
+
+@app.post("/api/commission-requests/<qid>/decision")
+@need("lecteur")
+def decide_commission_request(qid):
+    """La trésorerie accorde (en tout ou partie), demande des précisions ou refuse. Au-delà du seuil, le financement passe par la validation du président."""
+    require_finance_writer()
+    q, c, _ = cq_load(qid)
+    d, now, me_ = body(), int(time.time()), g.user["username"]
+    decision, note = d.get("decision"), txt(d.get("note"), 500)
+    if q["status"] != "en_attente":
+        raise ApiError("Cette requête n'est plus en attente de décision.", 409)
+    resp, label_ = com_responsables(c, q), f"{c['name']} — {q['title']}"
+    if decision in ("preciser", "refuser"):
+        if len(note) < 5:
+            raise ApiError("Un message est obligatoire (5 caractères minimum).")
+        status, title = ("a_preciser", "Précisions demandées par la trésorerie") if decision == "preciser" else ("refusee", "Requête refusée par la trésorerie")
+        notes = [(resp, "commission_requete", title, f"{label_} : {note}")]
+        if decision == "refuser":
+            notes.append((store.users_by_role("president"), "commission_requete", "Requête de commission refusée", f"{label_} · {fcfa(q['amount'])} : {note}"))
+        if not store.cq_move(q["id"], ("en_attente",), {"status": status, "decision_note": note, "decided_by": me_, "decided_at": now, "updated_at": now}, c["id"], notes, now):
+            raise ApiError("Cette requête a déjà été traitée.", 409)
+        audit("Requête de financement : " + ("précisions demandées" if decision == "preciser" else "refusée"), c["name"], f"{q['title']} · {note}")
+        return jsonify(ok=True, status=status)
+    if decision != "accorder":
+        raise ApiError("Décision invalide.")
+    granted = money(d.get("amount", q["amount"]), "Montant accordé", positive=True)
+    if granted > dbint(q["amount"]):
+        raise ApiError(f"Le montant accordé ne peut pas dépasser le montant demandé ({fcfa(q['amount'])}).")
+    bud = com_budget(c, [cq_sync(x) for x in store.cq_list(c["id"])])
+    if bud["budget"] and granted > bud["remaining"]:
+        raise ApiError(f"Cette commission n'a plus que {fcfa(bud['remaining'])} d'enveloppe budgétaire (budget {fcfa(bud['budget'])}, déjà engagé {fcfa(bud['committed'])}). "
+                       "Accordez un montant plus faible, ou demandez au président de revaloriser l'enveloppe.", 409)
+    data = clean("finances", {"date": datetime.now(timezone.utc).strftime("%Y-%m-%d"), "type": "Dépense", "categorie": "Financement commission", "montant": granted,
+                              "libelle": f"{c['name']} — {q['title']}"[:200], "mode": txt(d.get("mode"), 30) or "Espèces", "reference": "COM-" + q["id"][:8].upper(), "projet": ""}, strict=True)
+    check_finance_links(data)
+    st = gov()
+    if g.user["role"] == "tresorier" and st["rule_depense"] and granted > st["seuil"]:
+        vid, m = uuid.uuid4().hex[:12], store.mandate_active()
+        motif = f"Requête de la commission « {c['name']} » : {q['title']}" + (f" ({note})" if note else "")
+        store.val_create({"id": vid, "kind": "depense", "title": f"Financement de commission — {label_}"[:200], "amount": granted, "category": data["categorie"],
+                          "payload": {"op": "create", "data": data, "motif": motif[:500], "commission_request": q["id"]}, "by": me_, "now": now, "mandate_id": m["id"] if m else None})
+        f = {"status": "en_validation", "granted": granted, "validation_id": vid, "decision_note": note, "decided_by": me_, "decided_at": now, "updated_at": now}
+        notes = [(resp, "commission_requete", "Financement accordé, validation du président en cours", f"{label_} · {fcfa(granted)} : le montant dépasse le seuil de {fcfa(st['seuil'])}.")]
+        if not store.cq_move(q["id"], ("en_attente",), f, c["id"], notes, now):
+            store.val_draft_delete(vid, me_)
+            raise ApiError("Cette requête a déjà été traitée.", 409)
+        audit("Requête de financement accordée (validation du président requise)", c["name"], f"{q['title']} · {fcfa(granted)}")
+        return jsonify(ok=True, status="en_validation", validation_id=vid)
+    rid = uuid.uuid4().hex[:12]
+    store.add("finances", rid, {**data, "_cmr": q["id"]}, me_)
+    f = {"status": "accordee", "granted": granted, "finance_id": rid, "decision_note": note, "decided_by": me_, "decided_at": now, "updated_at": now}
+    notes = [(resp, "commission_requete", "Financement accordé", f"{label_} · {fcfa(granted)}" + (f" : {note}" if note else ""))]
+    pres = [p for p in store.users_by_role("president") if p not in resp]
+    if pres:
+        notes.append((pres, "commission_requete", "Financement accordé à une commission", f"{label_} · {fcfa(granted)}"))
+    if not store.cq_move(q["id"], ("en_attente",), f, c["id"], notes, now):
+        store.delete("finances", rid)  # décision simultanée : on annule l'écriture comptable créée
+        raise ApiError("Cette requête a déjà été traitée.", 409)
+    audit("Requête de financement accordée", c["name"], f"{q['title']} · {fcfa(granted)}")
+    try:
+        treasury_alert(data, rid)
+    except Exception:
+        app.logger.exception("alerte de seuil")
+    return jsonify(ok=True, status="accordee", finance_id=rid)
+
+
+# ---------------------------------------------------------------- pièces jointes des commissions (devis, factures proforma, photos, listes de présence…)
+def com_file_ref(ref):
+    q = store.cq_get(str(ref)[:32])
+    if q:
+        return store.com_get(q["commission_id"]), q, "requete"
+    r = store.cr_get(str(ref)[:32])
+    if r:
+        return store.com_get(r["commission_id"]), r, "bilan"
+    return None
+
+
+def com_file_view(ref):
+    t = com_file_ref(ref)
+    if not t or not t[0]:
+        return False
+    c, item, _ = t
+    if com_role_of(c["id"]):
+        return True
+    return com_staff() and item["status"] != "brouillon"
+
+
+def com_file_edit(ref, uploader=None):
+    """Ajouter ou retirer une pièce : seulement tant que l'élément est modifiable, par son auteur ou le responsable."""
+    t = com_file_ref(ref)
+    if not t or not t[0] or t[0]["status"] != "active":
+        return False
+    c, item, kind = t
+    mine = com_role_of(c["id"])
+    if not mine or item["status"] not in (("brouillon", "a_corriger") if kind == "bilan" else RQ_EDIT):
+        return False
+    if kind == "requete" and mine != "responsable":
+        return False
+    return uploader is None or uploader == g.user["username"] or mine == "responsable"
+
+
+# ================================================================== import des membres depuis Excel ou CSV (reprise de l'existant)
+IMPORT_MAX_BYTES, IMPORT_MAX_ROWS = 2 * 1024 * 1024, 2000
+IMPORT_HEADS = {
+    "nom": {"nom", "nomdefamille", "lastname", "name"},
+    "prenoms": {"prenoms", "prenom", "firstname"},
+    "promotion": {"promotion", "promo"},
+    "telephone": {"telephone", "tel", "phone", "contact", "numerodetelephone"},
+    "fonction": {"fonction", "poste", "role"},
+    "statut": {"statut", "status", "etat"},
+    "date_adhesion": {"dateadhesion", "datedadhesion", "adhesion", "dateinscription", "inscription"},
+}
+
+
+def _plain(s):
+    """Minuscules sans accents ni signes : « Date d'adhésion » devient « datedadhesion »."""
+    import unicodedata
+    s = unicodedata.normalize("NFD", str(s or "")).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]", "", s)
+
+
+def read_table(f):
+    """Lit un fichier .xlsx ou .csv et rend la liste des lignes (listes de cellules)."""
+    name, data = (f.filename or "").lower(), f.read(IMPORT_MAX_BYTES + 1)
+    if len(data) > IMPORT_MAX_BYTES:
+        raise ApiError("Fichier trop volumineux (2 Mo maximum).", 413)
+    if name.endswith(".xlsx"):
+        import io
+        import zipfile
+        if not data.startswith(b"PK"):
+            raise ApiError("Ce fichier n'est pas un classeur Excel (.xlsx) valide.")
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                if sum(i.file_size for i in z.infolist()) > 40 * 1024 * 1024:  # classeur « bombe » : refusé avant lecture
+                    raise ApiError("Classeur trop volumineux une fois décompressé.", 413)
+            from openpyxl import load_workbook
+            wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+            rows = [list(r) for r in wb.worksheets[0].iter_rows(values_only=True, max_row=IMPORT_MAX_ROWS + 2)]
+            wb.close()
+        except ApiError:
+            raise
+        except Exception:
+            raise ApiError("Impossible de lire ce classeur Excel : enregistrez-le de nouveau en .xlsx ou en .csv.")
+        return rows
+    if name.endswith(".csv") or name.endswith(".txt"):
+        import csv
+        import io
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = data.decode("cp1252", errors="replace")  # export CSV d'Excel en français
+        head = text.split("\n", 1)[0]
+        delim = max(";,\t", key=head.count) if any(d in head for d in ";,\t") else ";"
+        return [r for r in csv.reader(io.StringIO(text), delimiter=delim)][: IMPORT_MAX_ROWS + 2]
+    raise ApiError("Format non pris en charge : envoyez un fichier Excel (.xlsx) ou CSV. Un ancien .xls doit être enregistré en .xlsx.")
+
+
+def _cell(v):
+    from datetime import date as _d, datetime as _dt
+    if v is None:
+        return ""
+    if isinstance(v, _dt):
+        return v.date().isoformat()
+    if isinstance(v, _d):
+        return v.isoformat()
+    if isinstance(v, float) and v == int(v):
+        return str(int(v))  # un numéro de téléphone saisi comme nombre
+    return " ".join(str(v).split())
+
+
+def _import_date(s):
+    s = s.strip()
+    if not s:
+        return ""
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d/%m/%y"):
+        try:
+            return datetime.strptime(s, fmt).date().isoformat()
+        except ValueError:
+            pass
+    raise ValueError("date non reconnue (utilisez JJ/MM/AAAA)")
+
+
+def parse_member_rows(f):
+    """Valide chaque ligne comme la saisie à la main : rend [{line, data, state: ok|doublon|erreur, message}]."""
+    rows = read_table(f)
+    while rows and not any(_cell(x) for x in rows[0]):
+        rows.pop(0)
+    if not rows:
+        raise ApiError("Le fichier est vide.")
+    col = {}
+    for i, h in enumerate(rows[0]):
+        for k, names in IMPORT_HEADS.items():
+            if _plain(h) in names and k not in col:
+                col[k] = i
+    if "nom" not in col:
+        raise ApiError("Colonne « Nom » introuvable sur la première ligne. Téléchargez le modèle pour voir les colonnes attendues.")
+    body_rows = rows[1:]
+    if len(body_rows) > IMPORT_MAX_ROWS:
+        raise ApiError(f"Trop de lignes ({IMPORT_MAX_ROWS} maximum par import).", 413)
+    statuts = {_plain(s): s for s in ENUMS[("membres", "statut")][0]}
+    key = lambda d: (d["nom"].strip().lower(), d["prenoms"].strip().lower())
+    seen = {key(x) for col_, _id, x in store.records() if col_ == "membres"}
+    out = []
+    for n, r in enumerate(body_rows, start=2):
+        vals = {k: _cell(r[i]) if i < len(r) else "" for k, i in col.items()}
+        if not any(vals.values()):
+            continue
+        res = {"line": n, "data": None, "state": "ok", "message": ""}
+        try:
+            if not vals.get("nom"):
+                raise ValueError("nom manquant")
+            st = vals.get("statut", "")
+            if st:
+                if _plain(st) not in statuts:
+                    raise ValueError("statut inconnu (" + " / ".join(statuts.values()) + ")")
+                st = statuts[_plain(st)]
+            vals["statut"] = st or "Actif"
+            vals["date_adhesion"] = _import_date(vals.get("date_adhesion", ""))
+            if vals.get("telephone") and not re.fullmatch(r"[0-9+()./\- ]{6,30}", vals["telephone"]):
+                raise ValueError("téléphone invalide")
+            data = clean("membres", {**{k: "" for k in IMPORT_HEADS}, **vals, "attendu": 0, "paye": 0, "exercice": ""}, strict=True)
+            res["data"] = data
+            k = key(data)
+            if k in seen:
+                res["state"], res["message"] = "doublon", "Ce membre existe déjà (ou figure deux fois dans le fichier) : ignoré."
+            seen.add(k)
+        except (ValueError, ApiError) as e:
+            res["state"], res["message"] = "erreur", str(getattr(e, "msg", e))
+            res["data"] = {k: vals.get(k, "") for k in ("nom", "prenoms")}
+        out.append(res)
+    if not out:
+        raise ApiError("Aucune ligne à importer sous les en-têtes.")
+    return out
+
+
+@app.get("/api/members/import/template")
+@need("contributeur")
+def members_import_template():
+    import io
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Membres"
+    ws.append(["Nom", "Prénoms", "Promotion", "Téléphone", "Fonction", "Statut", "Date d'adhésion"])
+    ws.append(["KOUASSI", "Marie", "2022", "+225 07 00 00 00 00", "", "Actif", "15/09/2022"])
+    for c in ws[1]:
+        c.font = Font(bold=True)
+    for letter, w in zip("ABCDEFG", (22, 22, 12, 22, 20, 16, 18)):
+        ws.column_dimensions[letter].width = w
+    aide = wb.create_sheet("Aide")
+    for line in ("Une ligne par membre. Seul « Nom » est obligatoire.",
+                 "Statut : " + ", ".join(ENUMS[("membres", "statut")][0]) + " (« Actif » si la case est vide).",
+                 "Date d'adhésion : JJ/MM/AAAA, ou vide.",
+                 "Les cotisations ne s'importent pas : elles se saisissent par des reçus, pour que la comptabilité reste exacte.",
+                 "Supprimez la ligne d'exemple avant d'envoyer le fichier."):
+        aide.append([line])
+    aide.column_dimensions["A"].width = 110
+    buf = io.BytesIO()
+    wb.save(buf)
+    return Response(buf.getvalue(), mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": 'attachment; filename="modele-import-membres.xlsx"'})
+
+
+@app.post("/api/members/import")
+@need("contributeur")
+def members_import():
+    """Étape 1 (confirm absent) : contrôle et aperçu, rien n'est écrit. Étape 2 (confirm=1, même fichier) : crée les lignes valides, tout ou rien."""
+    if not can_write_finances(g.user["role"]):
+        raise ApiError("Seule la trésorerie enregistre des membres : le trésorier importe la liste existante.", 403)
+    f = request.files.get("file")
+    if f is None:
+        raise ApiError("Aucun fichier reçu.")
+    rows = parse_member_rows(f)
+    ok = [r for r in rows if r["state"] == "ok"]
+    summary = {"total": len(rows), "ok": len(ok), "doublons": sum(r["state"] == "doublon" for r in rows), "erreurs": sum(r["state"] == "erreur" for r in rows)}
+    if request.form.get("confirm") != "1":
+        return jsonify(**summary, imported=0, rows=rows[:300], truncated=len(rows) > 300)
+    if not ok:
+        raise ApiError("Aucune ligne valide à importer.")
+    store.bulk_create("membres", [(uuid.uuid4().hex[:12], r["data"]) for r in ok], g.user["username"])
+    audit("Import de membres", "membres", f"{len(ok)} ajoutés, {summary['doublons']} doublons et {summary['erreurs']} erreurs ignorés")
+    return jsonify(**summary, imported=len(ok), rows=[], truncated=False)
 
 
 # ================================================================== journal d'audit (administrateur uniquement)
@@ -3428,6 +4554,53 @@ def public_projets():
     r = jsonify(out)
     r.headers["Cache-Control"] = "public, max-age=60"
     return r
+
+
+@app.get("/api/public/activites")
+def public_activites():
+    """Activités publiées par le président, pour le site vitrine (autre adresse, d'où l'en-tête CORS : données publiques, lecture seule)."""
+    today, out = datetime.now(timezone.utc).strftime("%Y-%m-%d"), []
+    for rid, d in store.col("activites"):
+        if d.get("publie") == "Oui" and d.get("statut") != "Annulée":
+            out.append({"id": rid, **{k: d.get(k, "") for k in ACT_PUBLIC_FIELDS}, "a_venir": bool(d.get("date")) and d["date"] >= today})
+    # à venir d'abord (la plus proche en premier), puis les activités passées (la plus récente en premier)
+    out = sorted((a for a in out if a["a_venir"]), key=lambda a: a["date"]) + sorted((a for a in out if not a["a_venir"]), key=lambda a: a["date"], reverse=True)
+    r = jsonify(out)
+    r.headers["Cache-Control"] = "public, max-age=60"
+    r.headers["Access-Control-Allow-Origin"] = "*"
+    return r
+
+
+def partner_is_public(d):
+    return bool(d) and d.get("publie") == "Oui" and d.get("statut") == "Actif"
+
+
+@app.get("/api/public/partenaires")
+def public_partenaires():
+    """Partenaires actifs publiés par le président : nom, type, présentation, site et logo. Aucune coordonnée, aucun montant."""
+    base, versions, out = request.host_url, store.photo_versions(), []
+    for rid, d in store.col("partenaires"):
+        if partner_is_public(d):
+            logo = f"{base}api/public/partenaires/{rid}/logo?v={versions[rid]}" if rid in versions else ""
+            out.append({"id": rid, **{k: d.get(k, "") for k in PART_PUBLIC_FIELDS if k != "statut"}, "logo": logo})
+    out.sort(key=lambda x: x["nom"].casefold())
+    r = jsonify(out)
+    r.headers["Cache-Control"] = "public, max-age=60"
+    r.headers["Access-Control-Allow-Origin"] = "*"
+    return r
+
+
+@app.get("/api/public/partenaires/<pid>/logo")
+def public_partner_logo(pid):
+    if not partner_is_public(store.get("partenaires", pid)):
+        raise ApiError("Introuvable", 404)
+    rec = store.photo_get(pid)
+    if not rec:
+        raise ApiError("Introuvable", 404)
+    r = Response(base64.b64decode(rec["b64"]), mimetype=rec["mime"])
+    r.headers["Cache-Control"] = "public, max-age=3600"
+    r.set_etag(rec["v"])
+    return r.make_conditional(request)
 
 
 @app.get("/projets")

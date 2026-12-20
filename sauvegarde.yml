@@ -1,0 +1,120 @@
+# Sauvegarde nocturne COMPLÈTE de la base ADEPHARM (reçus, contributions, mandats, coffre, documents, comptes…).
+# 1) copie de toute la base  2) test de restauration dans une base jetable  3) chiffrement  4) stockage 90 jours.
+# Réglages : voir la section « Sauvegardes automatiques » du README.
+name: Sauvegarde nocturne
+
+on:
+  schedule:
+    - cron: "30 2 * * *"   # chaque nuit à 02 h 30 (heure UTC)
+  workflow_dispatch:         # bouton « Run workflow » pour lancer à la main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sauvegarde
+  cancel-in-progress: false
+
+jobs:
+  sauvegarde:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+    services:
+      verif:   # base jetable, uniquement pour vérifier que la copie se restaure
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: verif
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    steps:
+      - name: Vérifier les secrets
+        run: |
+          for v in DATABASE_URL BACKUP_PASSPHRASE; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Le secret $v est manquant (Settings > Secrets and variables > Actions)."
+              exit 1
+            fi
+          done
+
+      - name: Installer le client PostgreSQL 17
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y -qq postgresql-client-17
+
+      - name: Copier toute la base
+        run: |
+          set -euo pipefail
+          STAMP=$(date -u +%Y-%m-%d_%H%M)
+          echo "STAMP=$STAMP" >> "$GITHUB_ENV"
+          /usr/lib/postgresql/17/bin/pg_dump "$DATABASE_URL" \
+            --format=custom --no-owner --no-acl --file=adepharm.dump
+          SIZE=$(stat -c %s adepharm.dump)
+          echo "Taille de la copie : $SIZE octets"
+          if [ "$SIZE" -lt 10000 ]; then
+            echo "::error::Copie anormalement petite ($SIZE octets) : base vide ou accès refusé ?"
+            exit 1
+          fi
+
+      - name: Tester la restauration dans une base jetable
+        run: |
+          set -euo pipefail
+          export PGPASSWORD=verif
+          BIN=/usr/lib/postgresql/17/bin
+          createdb -h localhost -U postgres verif
+          "$BIN/pg_restore" --no-owner --no-acl -h localhost -U postgres -d verif adepharm.dump \
+            || echo "::warning::pg_restore a signalé des avertissements (voir le détail ci-dessus)."
+          q() { psql -h localhost -U postgres -d verif -v ON_ERROR_STOP=1 -tA -c "$1"; }
+
+          # les tables essentielles doivent exister dans la copie restaurée
+          for t in users records receipts contributions solicitations mandates validations vault files audit; do
+            if [ "$(q "SELECT to_regclass('public.$t') IS NOT NULL")" != "t" ]; then
+              echo "::error::Table « $t » absente de la copie restaurée."
+              exit 1
+            fi
+          done
+          # au moins un compte doit avoir été restauré
+          if [ "$(q "SELECT count(*) FROM users")" -lt 1 ]; then
+            echo "::error::Aucun compte utilisateur dans la copie restaurée."
+            exit 1
+          fi
+
+          # compte rendu lisible dans l'onglet « Summary » du lancement
+          {
+            echo "## Sauvegarde ADEPHARM du $STAMP"
+            echo ""
+            echo "Copie restaurée avec succès dans une base de contrôle. Lignes par table :"
+            echo ""
+            echo "| Table | Lignes |"
+            echo "|---|---|"
+            q "SELECT table_name || ' | ' || (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I', table_name), false, true, '')))[1]::text
+               FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE' ORDER BY 1" \
+              | sed 's/^/| /; s/$/ |/'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Chiffrer la copie
+        run: |
+          set -euo pipefail
+          gpg --batch --yes --pinentry-mode loopback --passphrase "$BACKUP_PASSPHRASE" \
+              --symmetric --cipher-algo AES256 \
+              --output "adepharm_${STAMP}.dump.gpg" adepharm.dump
+          shred -u adepharm.dump || rm -f adepharm.dump
+          ls -l adepharm_*.dump.gpg
+
+      - name: Conserver la copie chiffrée (90 jours)
+        uses: actions/upload-artifact@v4
+        with:
+          name: adepharm-sauvegarde-${{ env.STAMP }}
+          path: adepharm_*.dump.gpg
+          retention-days: 90
+          if-no-files-found: error

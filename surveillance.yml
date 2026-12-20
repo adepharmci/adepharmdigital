@@ -1,0 +1,33 @@
+# Vérification QUOTIDIENNE que le site en ligne répond (et lancement manuel possible : bouton « Run workflow »).
+# Si le site ne répond pas, la tâche passe au rouge et GitHub vous envoie un e-mail.
+# Pour une surveillance toutes les 5 minutes (et éviter la mise en veille de Render), utilisez un service gratuit
+# comme UptimeRobot : voir SURVEILLANCE.md. Ne mettez pas de ping fréquent ici : sur un dépôt privé, chaque passage consomme
+# vos minutes gratuites GitHub Actions.
+name: Surveillance du site
+
+on:
+  schedule:
+    - cron: "0 7 * * *"   # chaque matin à 07 h 00 (heure UTC)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      SITE_URL: ${{ vars.SITE_URL || 'https://adepharmdigital.onrender.com' }}
+    steps:
+      - name: Le site répond-il ?
+        run: |
+          set -u
+          code=000
+          for i in 1 2 3 4 5 6; do   # un service endormi peut mettre jusqu'à une minute à se réveiller
+            code=$(curl -s -o /tmp/r -w '%{http_code}' --max-time 45 "$SITE_URL/health" || true)
+            if [ "$code" = "200" ] && [ "$(cat /tmp/r)" = "ok" ]; then echo "Le site répond (essai $i)."; exit 0; fi
+            sleep 10
+          done
+          echo "::error::Le site ne répond pas correctement (dernier code HTTP : $code)."
+          exit 1

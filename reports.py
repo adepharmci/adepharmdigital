@@ -278,6 +278,52 @@ def partenaire(partner, sols, ctbs, sol_status, meta):
             "blocks": blocks, "slug": f"partenaire-{slug(partner.get('nom', ''))}", "summary_first": True}
 
 
+# ------------------------------------------------------------------ rapport 4 : bilan d'activité d'une commission
+def bilan(commission, rep, activity, responsables, meta):
+    """commission : nom ; rep : bilan (dict) ; activity : nom de l'activité liée ; responsables : noms ; meta : en-tête commun."""
+    d1, d2 = to_date(rep.get("period_start")), to_date(rep.get("period_end"))
+    period = f"du {fr(d1)} au {fr(d2)}" if d1 and d2 else (f"à partir du {fr(d1)}" if d1 else (f"jusqu'au {fr(d2)}" if d2 else ""))
+    status = {"brouillon": "Brouillon (non envoyé)", "soumis": "Envoyé au président", "a_corriger": "Correction demandée par le président", "pris_en_compte": "Pris en compte par le président"}.get(rep.get("status"), "")
+    facts = [("Commission", commission), ("Activité concernée", activity), ("Période", period), ("Rédigé par", rep.get("author", "")),
+             ("Envoyé le", rep.get("submitted_txt", "")), ("Participants", str(num(rep.get("participants"))) if num(rep.get("participants")) else ""),
+             ("Dépenses engagées", money(rep.get("spent")) + " FCFA" if num(rep.get("spent")) else ""), ("Statut", status)]
+    blocks = [{"type": "facts", "title": "Informations générales", "items": [x for x in facts if x[1]]}]
+    for title, key in (("Résumé de l'activité", "summary"), ("Résultats obtenus", "results"), ("Difficultés rencontrées", "difficulties"), ("Suite à donner", "next_steps")):
+        if (rep.get(key) or "").strip():
+            blocks.append({"type": "text", "title": title, "text": rep[key]})
+    if rep.get("status") == "a_corriger":
+        blocks.append({"type": "text", "title": f"Correction demandée par {rep.get('reviewed_by', '')}", "text": rep.get("review_note", "")})
+    if rep.get("status") == "pris_en_compte":
+        blocks.append({"type": "text", "title": f"Pris en compte par {rep.get('reviewed_by', '')}", "text": rep.get("review_note") or f"Le {rep.get('reviewed_txt', '')}"})
+    if rep.get("status") == "brouillon":
+        blocks.append({"type": "note", "text": "Brouillon : ce document n'est pas définitif et n'a pas été envoyé au président."})
+    blocks.append({"type": "signatures", "items": [("Le responsable de la commission", ", ".join(responsables)), ("Le Président", meta.get("president", ""))]})
+    return {"title": f"Bilan d'activité — {rep.get('title', '')}", "subtitle": commission if commission.lower().startswith("commission") else f"Commission {commission}", "orientation": "portrait", "meta": _meta(meta),
+            "blocks": blocks, "slug": f"bilan-{slug(commission)}-{slug(rep.get('title', ''))}", "summary_first": True}
+
+
+# ------------------------------------------------------------------ rapport 5 : requête de financement d'une commission
+def requete(commission, q, activity, responsables, meta):
+    status = {"brouillon": "Brouillon (non envoyé)", "en_attente": "En attente de la trésorerie", "a_preciser": "Précisions demandées par la trésorerie",
+              "en_validation": "En validation par le président", "accordee": "Accordée", "refusee": "Refusée", "annulee": "Retirée"}.get(q.get("status"), "")
+    d = to_date(q.get("needed_date"))
+    facts = [("Commission", commission), ("Objet", q.get("title", "")), ("Activité concernée", activity), ("Demandée par", q.get("author", "")),
+             ("Envoyée le", q.get("submitted_txt", "")), ("Montant demandé", money(q.get("amount")) + " FCFA"), ("Date souhaitée", fr(d) if d else ""), ("Statut", status)]
+    if q.get("status") in ("accordee", "en_validation"):
+        facts.append(("Montant accordé", money(q.get("granted")) + " FCFA"))
+    if q.get("decided_txt") and q.get("status") in ("accordee", "refusee", "a_preciser", "en_validation"):
+        facts.append(("Décision de", f"{q.get('decided_by', '')} le {q['decided_txt']}"))
+    blocks = [{"type": "facts", "title": "Requête de financement", "items": [x for x in facts if x[1]]},
+              {"type": "text", "title": "Justification", "text": q.get("motif", "")}]
+    if (q.get("decision_note") or "").strip():
+        blocks.append({"type": "text", "title": "Message de la trésorerie", "text": q["decision_note"]})
+    if q.get("status") == "brouillon":
+        blocks.append({"type": "note", "text": "Brouillon : cette requête n'a pas encore été envoyée à la trésorerie."})
+    blocks.append({"type": "signatures", "items": [("Le responsable de la commission", ", ".join(responsables)), ("Le Trésorier", meta.get("treasurer", "")), ("Le Président", meta.get("president", ""))]})
+    return {"title": f"Requête de financement — {q.get('title', '')}", "subtitle": commission if commission.lower().startswith("commission") else f"Commission {commission}",
+            "orientation": "portrait", "meta": _meta(meta), "blocks": blocks, "slug": f"requete-{slug(commission)}-{slug(q.get('title', ''))}", "summary_first": True}
+
+
 # ------------------------------------------------------------------ moteur Excel
 def _sheet_title(title, used):
     t = re.sub(r"[\[\]:*?/\\]", " ", title).strip()[:31] or "Feuille"
@@ -351,6 +397,12 @@ def to_xlsx(doc):
             ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=6)
             ws.row_dimensions[r].height = 30
             r += 1
+        elif t == "text":
+            put(ws, r, 1, b["title"], bold=True, color=BLUE)
+            put(ws, r + 1, 1, b["text"])
+            ws.merge_cells(start_row=r + 1, start_column=1, end_row=r + 1, end_column=6)
+            ws.row_dimensions[r + 1].height = min(400, 15 * (len(str(b["text"])) // 90 + str(b["text"]).count("\n") + 1))
+            r += 3
         elif t == "signatures":
             r += 1
             for role, name in b["items"]:
@@ -424,6 +476,7 @@ def to_pdf(doc, logo=None, clip=400):
         "b": ParagraphStyle("b", fontName="Helvetica-Bold", fontSize=8.6, leading=11, textColor=ink),
         "br": ParagraphStyle("br", fontName="Helvetica-Bold", fontSize=8.6, leading=11, textColor=ink, alignment=TA_RIGHT),
         "note": ParagraphStyle("n", fontName="Helvetica-Oblique", fontSize=8.4, leading=11, textColor=grey, spaceBefore=4),
+        "body": ParagraphStyle("body", fontName="Helvetica", fontSize=9.8, leading=13.6, textColor=ink),
         "kl": ParagraphStyle("kl", fontName="Helvetica", fontSize=7.8, leading=10, textColor=grey),
         "kv": ParagraphStyle("kv", fontName="Helvetica-Bold", fontSize=13, leading=16, textColor=ink),
     }
@@ -506,6 +559,10 @@ def to_pdf(doc, logo=None, clip=400):
         elif t == "table":
             story.append(Paragraph(esc(b["title"]), st["h"]))
             story.append(table_flow(b) if b["rows"] else Paragraph(esc(b.get("empty") or "Aucune donnée."), st["note"]))
+        elif t == "text":
+            story.append(Paragraph(esc(b["title"]), st["h"]))
+            for para in str(b["text"]).replace("\r", "").split("\n"):  # un paragraphe par ligne : les retours à la ligne saisis sont conservés
+                story.append(Paragraph(esc(para) if para.strip() else "&nbsp;", st["body"]))
         elif t == "note":
             story.append(Paragraph(esc(b["text"]), st["note"]))
         elif t == "signatures":

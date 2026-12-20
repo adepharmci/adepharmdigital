@@ -1,0 +1,22 @@
+# GitHub propose lui-même les mises à jour de dépendances (une demande de fusion par mise à jour).
+# Les tests ci-dessus s'exécutent sur chaque proposition : ne fusionnez que si tout est vert.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+  - package-ecosystem: npm
+    directory: "/frontend"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: monthly
